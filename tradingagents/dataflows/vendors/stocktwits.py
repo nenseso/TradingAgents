@@ -27,7 +27,7 @@ from datetime import datetime
 from urllib.request import Request, urlopen
 
 from tradingagents.dataflows.date_window import coverage_gap, in_window
-from tradingagents.dataflows.symbols import crypto_base
+from tradingagents.dataflows.symbols import crypto_base, futures_root
 
 # On macOS with Python 3.13+, curl_cffi's native extension needs CoreFoundation pre-loaded
 # to resolve _CFArrayAppendValue symbols in flat namespace.
@@ -118,14 +118,19 @@ def _body(message) -> str:
 
 
 def _stocktwits_symbol(ticker: str) -> str:
-    """Map a crypto pair to StockTwits' ``<BASE>.X`` convention.
+    """Map Yahoo crypto and futures symbols to StockTwits conventions.
 
-    StockTwits lists crypto as ``BTC.X`` (Yahoo's ``BTC-USD`` form 404s), so any
-    crypto symbol resolves to its base plus ``.X``; other symbols pass through
-    upper-cased.
+    StockTwits lists crypto as ``<BASE>.X`` (Yahoo's ``BTC-USD`` 404s) and
+    futures as ``<ROOT>_F`` (Yahoo's ``GC=F`` 404s). Other symbols pass
+    through upper-cased.
     """
     base = crypto_base(ticker)
-    return f"{base}.X" if base else ticker.strip().upper()
+    if base:
+        return f"{base}.X"
+    root = futures_root(ticker)
+    if root:
+        return f"{root}_F"
+    return ticker.strip().upper()
 
 
 def fetch_stocktwits_messages(

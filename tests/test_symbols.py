@@ -5,7 +5,7 @@ import unittest
 import pytest
 
 from tradingagents.dataflows.errors import NoMarketDataError
-from tradingagents.dataflows.symbols import crypto_base, normalize_symbol
+from tradingagents.dataflows.symbols import crypto_base, futures_root, normalize_symbol
 
 
 @pytest.mark.unit
@@ -102,6 +102,30 @@ class TestCryptoBase(unittest.TestCase):
         # crypto_base is the shared primitive behind the -USD normalization.
         self.assertEqual(normalize_symbol("BTCUSD"), "BTC-USD")
         self.assertEqual(crypto_base("BTCUSD"), "BTC")
+
+
+@pytest.mark.unit
+class TestFuturesRoot(unittest.TestCase):
+    def test_resolves_yahoo_futures_and_spot_commodities(self):
+        for raw, expected in (
+            ("GC=F", "GC"),
+            ("gc=f", "GC"),
+            ("XAUUSD", "GC"),
+            ("XAUUSD+", "GC"),
+            ("SI=F", "SI"),
+            ("XAGUSD", "SI"),
+            ("CL=F", "CL"),
+            ("USOIL", "CL"),
+            ("NG=F", "NG"),
+            ("HG=F", "HG"),
+            ("ES=F", "ES"),
+            ("NQ=F", "NQ"),
+        ):
+            self.assertEqual(futures_root(raw), expected)
+
+    def test_equities_etfs_crypto_and_forex_return_none(self):
+        for raw in ("AAPL", "GLD", "GOLD", "WTI", "BRK-B", "BTC-USD", "EURUSD=X", "^GSPC", "", None):
+            self.assertIsNone(futures_root(raw))
 
 
 if __name__ == "__main__":

@@ -34,7 +34,7 @@ from urllib.request import Request, urlopen
 import requests
 
 from tradingagents.dataflows.date_window import coverage_gap, in_window
-from tradingagents.dataflows.symbols import crypto_base
+from tradingagents.dataflows.symbols import crypto_base, futures_root
 
 logger = logging.getLogger(__name__)
 
@@ -87,14 +87,55 @@ DEFAULT_SUBREDDITS = ("wallstreetbets", "stocks", "investing")
 CRYPTO_SUBREDDITS = ("CryptoCurrency", "CryptoMarkets")
 _COIN_SUBREDDITS = {"BTC": "Bitcoin", "ETH": "ethereum", "SOL": "solana"}
 
+# Commodity and index futures reach us as Yahoo ``<ROOT>=F`` symbols (e.g.
+# ``GC=F``) that almost nobody types on Reddit. Search the underlying market's
+# plain name (or contract root) in commodity/futures communities instead.
+COMMODITY_SUBREDDITS = ("Commodities", "FuturesTrading")
+FUTURES_SUBREDDITS = ("FuturesTrading",)
+_COMMODITY_FUTURES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "GC": ("gold", ("Gold",) + COMMODITY_SUBREDDITS),
+    "SI": ("silver", ("Silverbugs",) + COMMODITY_SUBREDDITS),
+    "PL": ("platinum", COMMODITY_SUBREDDITS),
+    "PA": ("palladium", COMMODITY_SUBREDDITS),
+    "HG": ("copper", COMMODITY_SUBREDDITS),
+    "CL": ("oil", COMMODITY_SUBREDDITS),
+    "BZ": ("oil", COMMODITY_SUBREDDITS),
+    "NG": ("natural gas", COMMODITY_SUBREDDITS),
+}
+
 
 def subreddits_for(ticker: str) -> tuple[str, ...]:
-    """The subreddits searched for ``ticker``: crypto communities for a crypto pair."""
+    """The subreddits searched for ``ticker``: crypto communities for a crypto
+    pair, commodity/futures communities for a futures contract, and the default
+    stock communities otherwise."""
     base = crypto_base(ticker)
-    if not base:
-        return DEFAULT_SUBREDDITS
-    coin = _COIN_SUBREDDITS.get(base)
-    return ((coin,) if coin else ()) + CRYPTO_SUBREDDITS
+    if base:
+        coin = _COIN_SUBREDDITS.get(base)
+        return ((coin,) if coin else ()) + CRYPTO_SUBREDDITS
+    root = futures_root(ticker)
+    if root:
+        if root in _COMMODITY_FUTURES:
+            return _COMMODITY_FUTURES[root][1]
+        return FUTURES_SUBREDDITS
+    return DEFAULT_SUBREDDITS
+
+
+def search_query_for(ticker: str) -> str:
+    """The Reddit search query used for ``ticker``.
+
+    Yahoo-formatted crypto pairs (``BTC-USD``) and futures (``GC=F``) rarely
+    appear verbatim in Reddit posts; translate them to the asset term people
+    actually write while leaving equities and ETFs untouched.
+    """
+    base = crypto_base(ticker)
+    if base:
+        return base
+    root = futures_root(ticker)
+    if root:
+        if root in _COMMODITY_FUTURES:
+            return _COMMODITY_FUTURES[root][0]
+        return root
+    return ticker
 
 # Reddit's maximum page size. A week of posts for a ticker across the default
 # subreddits fits well inside one page, which keeps a high-volume subreddit from
@@ -452,9 +493,9 @@ def fetch_reddit_posts(
     per-subreddit cut, so the posts it keeps fill the slots.
     """
     subreddits = list(subreddits or subreddits_for(ticker))
-    # Crypto reaches us as a Yahoo pair (BTC-USD); search Reddit for the base
-    # ("BTC") so the query actually matches discussion instead of near-nothing.
-    ticker = crypto_base(ticker) or ticker
+    # Crypto pairs (BTC-USD) and Yahoo futures (GC=F) rarely match Reddit text
+    # verbatim; search the asset term people actually use instead.
+    ticker = search_query_for(ticker)
     label = ", ".join(f"r/{s}" for s in subreddits)
     use_browser = not require_oauth and os.getenv("TRADINGAGENTS_REDDIT_BROWSER_ENABLED", "").lower() in {"true", "1", "yes"}
     try:

@@ -5,7 +5,7 @@ prompt, so the model reports on data it was given rather than inventing posts:
 
   1. News headlines: Yahoo Finance
   2. StockTwits messages: the cashtag stream, with Bullish/Bearish tags
-  3. Reddit posts: r/wallstreetbets, r/stocks, r/investing, or crypto communities for a crypto pair
+  3. Reddit posts: r/wallstreetbets, r/stocks, r/investing, crypto communities for a crypto pair, or commodity/futures communities for a future
 
 Each source is trimmed to the analysis window. With a TypeSafe key, the social
 posts are screened by Jev first (see post_screen). These feeds serve recent items
@@ -40,8 +40,10 @@ from tradingagents.agents.structured import (
 from tradingagents.agents.tool_audit import PrefetchAudit
 from tradingagents.agents.tools import get_news as get_news
 from tradingagents.dataflows.vendors.reddit import (
+    COMMODITY_SUBREDDITS,
     CRYPTO_SUBREDDITS,
     DEFAULT_SUBREDDITS,
+    FUTURES_SUBREDDITS,
     fetch_reddit_posts,
     subreddits_for,
 )
@@ -294,10 +296,27 @@ def _build_system_message(
     """Assemble the sentiment analyst's instructions without source payloads."""
     if subreddits == DEFAULT_SUBREDDITS:
         character = "r/wallstreetbets is often contrarian/exuberant; r/stocks more measured; r/investing longer-term"
-    elif len(subreddits) > len(CRYPTO_SUBREDDITS):
-        character = f"r/{subreddits[0]} leans toward the coin's holders; r/CryptoCurrency and r/CryptoMarkets are broader"
+    elif set(subreddits) & set(CRYPTO_SUBREDDITS):
+        if len(subreddits) > len(CRYPTO_SUBREDDITS):
+            character = f"r/{subreddits[0]} leans toward the coin's holders; r/CryptoCurrency and r/CryptoMarkets are broader"
+        else:
+            character = "r/CryptoCurrency and r/CryptoMarkets are broad crypto communities"
+    elif set(subreddits) & set(COMMODITY_SUBREDDITS):
+        if subreddits[0] not in COMMODITY_SUBREDDITS:
+            character = (
+                f"r/{subreddits[0]} leans toward physical holders/enthusiasts "
+                "(distinguish price/macro sentiment from coin-collecting posts); "
+                "r/Commodities is broader macro/supply-demand; r/FuturesTrading focuses on active futures traders"
+            )
+        else:
+            character = (
+                "r/Commodities covers broader commodity fundamentals; "
+                "r/FuturesTrading focuses on active futures traders"
+            )
+    elif subreddits == FUTURES_SUBREDDITS:
+        character = "r/FuturesTrading focuses on active futures traders and short-term/swing positioning"
     else:
-        character = "r/CryptoCurrency and r/CryptoMarkets are broad crypto communities"
+        character = "interpret each subreddit according to its community focus"
 
     return f"""You are a financial market sentiment analyst. Your task is to produce a comprehensive sentiment report for {ticker} covering the period from {start_date} to {end_date}, drawing on three complementary data sources that have already been collected for you.
 

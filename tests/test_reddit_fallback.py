@@ -513,13 +513,36 @@ def test_an_unavailable_screen_keeps_every_post_and_says_so():
 @pytest.mark.unit
 @pytest.mark.parametrize("ticker, expected", [
     ("NVDA", ("wallstreetbets", "stocks", "investing")),
+    ("GOLD", ("wallstreetbets", "stocks", "investing")),
     ("BTC-USD", ("Bitcoin", "CryptoCurrency", "CryptoMarkets")),
     ("ETH-USD", ("ethereum", "CryptoCurrency", "CryptoMarkets")),
     ("SOL-USD", ("solana", "CryptoCurrency", "CryptoMarkets")),
     ("DOGE-USD", ("CryptoCurrency", "CryptoMarkets")),
+    ("GC=F", ("Gold", "Commodities", "FuturesTrading")),
+    ("XAUUSD+", ("Gold", "Commodities", "FuturesTrading")),
+    ("SI=F", ("Silverbugs", "Commodities", "FuturesTrading")),
+    ("CL=F", ("Commodities", "FuturesTrading")),
+    ("NG=F", ("Commodities", "FuturesTrading")),
+    ("ES=F", ("FuturesTrading",)),
 ])
 def test_a_crypto_ticker_is_searched_in_crypto_communities(ticker, expected):
     assert reddit.subreddits_for(ticker) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ticker, expected", [
+    ("NVDA", "NVDA"),
+    ("GOLD", "GOLD"),
+    ("BTC-USD", "BTC"),
+    ("GC=F", "gold"),
+    ("XAUUSD", "gold"),
+    ("SI=F", "silver"),
+    ("CL=F", "oil"),
+    ("NG=F", "natural gas"),
+    ("ES=F", "ES"),
+])
+def test_search_query_translates_crypto_and_futures(ticker, expected):
+    assert reddit.search_query_for(ticker) == expected
 
 
 @pytest.mark.unit
@@ -529,4 +552,14 @@ def test_a_crypto_pair_is_fetched_from_its_communities_in_one_request():
     fetch.assert_called_once()
     query, subs = fetch.call_args.args[:2]
     assert (query, subs) == ("ETH", "ethereum+CryptoCurrency+CryptoMarkets")
+    assert "r/wallstreetbets" not in out
+
+
+@pytest.mark.unit
+def test_a_commodity_future_is_fetched_from_commodity_communities():
+    with patch.object(reddit, "_fetch_subreddit_rss", return_value=[]) as fetch:
+        out = reddit.fetch_reddit_posts("GC=F")
+    fetch.assert_called_once()
+    query, subs = fetch.call_args.args[:2]
+    assert (query, subs) == ("gold", "Gold+Commodities+FuturesTrading")
     assert "r/wallstreetbets" not in out

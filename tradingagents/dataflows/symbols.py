@@ -94,6 +94,37 @@ def crypto_base(raw: str) -> str | None:
     return None
 
 
+# Continuous Yahoo futures symbols like ``GC=F``, ``SI=F``, ``CL=F``, ``ES=F``.
+_YAHOO_FUTURE = re.compile(r"^([A-Z0-9]{1,5})=F$")
+
+# Unambiguous broker/CFD spot symbols that resolve to a futures root.
+# Real equity tickers that alias on the Yahoo path (e.g. ``GOLD`` for Barrick,
+# ``WTI`` for W&T Offshore) are intentionally omitted so social fetchers do not
+# hijack stock symbols.
+_SPOT_TO_FUTURES_ROOT = {
+    "XAUUSD": "GC", "XAU": "GC",
+    "XAGUSD": "SI", "XAG": "SI",
+    "XPTUSD": "PL", "XPDUSD": "PA",
+    "WTICOUSD": "CL", "USOIL": "CL",
+    "BCOUSD": "BZ", "UKOIL": "BZ",
+    "NATGAS": "NG", "XNGUSD": "NG",
+    "XCUUSD": "HG",
+}
+
+
+def futures_root(raw: str) -> str | None:
+    """Return the futures contract root (e.g. ``GC``) for a Yahoo ``<ROOT>=F``
+    future or unambiguous spot-commodity broker symbol (``XAUUSD``, ``XAUUSD+``),
+    or None for equities, ETFs, forex, and crypto. Purely syntactic.
+    """
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().upper().rstrip("+")
+    if m := _YAHOO_FUTURE.match(s):
+        return m.group(1)
+    return _SPOT_TO_FUTURES_ROOT.get(s)
+
+
 def _normalize_crypto(s: str) -> str | None:
     """Return ``<BASE>-USD`` for a known USD/USDT/USDC-quoted crypto, else None."""
     base = crypto_base(s)

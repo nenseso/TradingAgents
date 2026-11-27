@@ -60,6 +60,13 @@ class TestStockTwitsCryptoSymbols:
             ("AMD", "AMD"),
             ("BRK-B", "BRK-B"),       # dashed class share: untouched
             ("GOLD", "GOLD"),         # real equity (aliases elsewhere): untouched here
+            ("WTI", "WTI"),           # real equity: untouched here
+            ("GC=F", "GC_F"),         # Yahoo gold futures -> StockTwits _F
+            ("gc=f", "GC_F"),
+            ("XAUUSD+", "GC_F"),      # broker spot gold -> StockTwits gold futures
+            ("SI=F", "SI_F"),
+            ("CL=F", "CL_F"),
+            ("ES=F", "ES_F"),
             ("XYZ-USD", "XYZ-USD"),   # unknown base: not treated as crypto
         ],
     )
@@ -76,6 +83,17 @@ class TestStockTwitsCryptoSymbols:
         with patch.object(stocktwits, "urlopen", side_effect=fake_urlopen):
             stocktwits.fetch_stocktwits_messages("BTC-USD")
         assert "/symbol/BTC.X.json" in seen["url"]
+
+    def test_futures_ticker_requests_underscore_f_endpoint(self):
+        seen = {}
+
+        def fake_urlopen(req, timeout=None):
+            seen["url"] = req.full_url
+            raise TimeoutError("stop after capturing the URL")
+
+        with patch.object(stocktwits, "urlopen", side_effect=fake_urlopen):
+            stocktwits.fetch_stocktwits_messages("GC=F")
+        assert "/symbol/GC_F.json" in seen["url"]
 
 
 def _stream(*bodies):
