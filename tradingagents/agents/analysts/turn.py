@@ -4,6 +4,8 @@ import json
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from tradingagents.agents.context import wrap_untrusted_data
+
 WRAP_UP = (
     "You have used every tool round this report allows. Write your final report "
     "now from the tool results above, and say which data you could not retrieve."
@@ -23,7 +25,12 @@ def take_turn(prompt, llm, tools, messages):
         prompt = prompt.partial(tool_names="none; your tool rounds are spent")
         result = (prompt | llm).invoke(_as_text(messages))
         return result, result.content
-    result = (prompt | llm.bind_tools(tools)).invoke(messages)
+    model_messages = [
+        message.model_copy(update={"content": _tool_data(message)})
+        if isinstance(message, ToolMessage) else message
+        for message in messages
+    ]
+    result = (prompt | llm.bind_tools(tools)).invoke(model_messages)
     return result, "" if result.tool_calls else result.content
 
 
@@ -36,7 +43,11 @@ def _as_text(messages):
             calls = "; ".join(f"{c['name']}({json.dumps(c['args'], default=str)})" for c in message.tool_calls)
             written.append(AIMessage(content=f"{said}\n[Called {calls}]".strip()))
         elif isinstance(message, ToolMessage):
-            written.append(HumanMessage(content=f"[{message.name or 'Tool'} returned]\n{message.content}"))
+            written.append(HumanMessage(content=_tool_data(message)))
         else:
             written.append(message)
     return written
+
+
+def _tool_data(message: ToolMessage) -> str:
+    return wrap_untrusted_data(f"tool:{message.name or 'tool'}", str(message.content))

@@ -223,6 +223,33 @@ MODEL_OPTIONS: ProviderModeOptions = {
     "bedrock": _CUSTOM_ONLY,
     # The plan's models are listed live from OpenAI once signed in.
     "chatgpt": _CUSTOM_ONLY,
+    # Codex's own model list for a ChatGPT sign-in, not the API's.
+    "codex": {
+        "quick": [
+            ("GPT-6.1 Terra - Balances intelligence and speed", "gpt-6.1-terra"),
+            ("GPT-6 Luna - Fastest", "gpt-6-luna"),
+            ("Custom model ID", "custom"),
+        ],
+        "deep": [
+            ("GPT-6.1 Sol - Complex reasoning and analysis", "gpt-6.1-sol"),
+            ("GPT-6 Astra - Hardest multi-step reasoning", "gpt-6-astra"),
+            ("Custom model ID", "custom"),
+        ],
+    },
+    "claude_code": {
+        "quick": [
+            ("Claude Sonnet 5.5 - Best speed and intelligence balance", "claude-sonnet-5-5"),
+            ("Claude Haiku 5.5 - Fastest", "claude-haiku-5-5"),
+            ("Claude Opus 5.5 - Frontier agentic and enterprise work", "claude-opus-5-5"),
+            ("Custom model ID", "custom"),
+        ],
+        "deep": [
+            ("Claude Opus 5.5 - Frontier agentic and enterprise work", "claude-opus-5-5"),
+            ("Claude Fable 5.1 - Most capable, demanding long-horizon reasoning", "claude-fable-5-1"),
+            ("Claude Sonnet 5.5 - Near-frontier intelligence at Sonnet cost", "claude-sonnet-5-5"),
+            ("Custom model ID", "custom"),
+        ],
+    },
 }
 
 

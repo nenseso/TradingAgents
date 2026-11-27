@@ -1,17 +1,22 @@
 import hashlib
 import json
 import logging
+import math
 import os
-from contextlib import contextmanager
+import uuid
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import tradingagents
 from tradingagents.agents.context import build_instrument_context, resolve_instrument_identity
-from tradingagents.agents.rating import run_rating
+from tradingagents.agents.rating import extract_rating, run_rating
 from tradingagents.dataflows.config import run_config, run_config_context, set_config
 from tradingagents.dataflows.date_window import get_current_date, is_historical
+from tradingagents.dataflows.errors import VendorError
+from tradingagents.dataflows.session_cutoff import as_utc, utc_now
 from tradingagents.dataflows.symbols import safe_ticker_component
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.llm_clients import create_tier_client, tier_provider
@@ -19,7 +24,13 @@ from tradingagents.memory import TradingMemoryLog, settlement
 from tradingagents.memory.reflection import Reflector
 from tradingagents.reporting import write_report_tree
 
-from .checkpointer import checkpoint_step, clear_checkpoint, get_checkpointer, thread_id
+from .checkpointer import (
+    CheckpointLockError,
+    checkpoint_run_lock,
+    clear_checkpoint,
+    get_checkpointer,
+    thread_id,
+)
 from .conditional_logic import ConditionalLogic
 from .propagation import Propagator
 from .setup import GraphSetup
@@ -45,6 +56,7 @@ def _validate_trade_date(trade_date) -> str:
 # whether it checkpoints, and how often it retries a provider.
 _NOT_IN_SIGNATURE = frozenset({
     "results_dir", "data_cache_dir", "memory_log_path", "checkpoint_enabled", "llm_max_retries",
+    "report_tool_audit_enabled",
 })
 
 
@@ -66,6 +78,10 @@ class TradingAgentsGraph:
             config: Configuration dictionary. If None, uses default config
             callbacks: Optional list of callback handlers (e.g., for tracking LLM/tool stats)
         """
+        from tradingagents.track_record import code_commit, code_hash
+        code_hash()
+        code_commit()
+
         self.debug = debug
         self.config = config or DEFAULT_CONFIG
         self.callbacks = callbacks or []
@@ -98,6 +114,7 @@ class TradingAgentsGraph:
             self.deep_thinking_llm,
             self.conditional_logic,
             max_tool_rounds,
+            audit_enabled=bool(self.config.get("report_tool_audit_enabled", False)),
         )
 
         self.propagator = Propagator(
@@ -111,7 +128,9 @@ class TradingAgentsGraph:
         # Set up the graph: keep the workflow for recompilation with a checkpointer.
         self.workflow = self.graph_setup.setup_graph(selected_analysts, memory_node=self._memory_step)
         self.graph = self.workflow.compile()
+        self._checkpoint_guard = Lock()
         self._checkpointer_ctx = None
+        self._checkpoint_address = None
         self._resuming = False
 
     def resolve_instrument_context(self, ticker: str, asset_type: str = "stock",
@@ -125,6 +144,10 @@ class TradingAgentsGraph:
         graph regardless of entry point.
         """
         identity = resolve_instrument_identity(ticker)
+        if asset_type == "stock":
+            from tradingagents.agents.context import is_etf_instrument
+            if is_etf_instrument(ticker, self.config, identity):
+                asset_type = "etf"
         return build_instrument_context(ticker, asset_type, identity, trade_date)
 
     def _memory_as_of(self, trade_date) -> str | None:
@@ -149,7 +172,7 @@ class TradingAgentsGraph:
         """
         settings = {k: v for k, v in self.config.items() if k not in _NOT_IN_SIGNATURE}
         digest = hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode()).hexdigest()[:12]
-        return "|".join([
+        signature = [
             "analysts=" + ",".join(self.selected_analysts),
             f"debate={self.config['max_debate_rounds']}",
             f"risk={self.config['max_risk_discuss_rounds']}",
@@ -161,8 +184,13 @@ class TradingAgentsGraph:
             # before the Memory Log step would resume without the lessons.
             "analysts=parallel",
             "memory=parallel",
-            f"settings={digest}",
-        ])
+            "decisions=strict-target-v2",
+            "prompt_boundary=v1",
+            "price_cutoff=v1",
+        ]
+        if self.config.get("report_tool_audit_enabled", False):
+            signature.append("audit=v1")
+        return "|".join([*signature, f"settings={digest}"])
 
     def propagate(self, company_name, trade_date, asset_type: str = "stock", portfolio=None):
         """Run the trading agents graph for a company on a specific date.
@@ -194,29 +222,45 @@ class TradingAgentsGraph:
         ``thread_id`` to inject into the stream/invoke ``config`` (or ``None``
         when checkpointing is disabled).
 
-        Pair every call with :meth:`end_checkpoint` in a ``finally``. Both
+        Pair a successful call with :meth:`end_checkpoint` in a ``finally``. Both
         ``propagate`` (via :meth:`checkpoint_scope`) and the CLI stream path use
         this so ``--checkpoint`` actually resumes (#1249); previously the setup
         lived only inside ``propagate`` and the CLI streamed the checkpointer-less
         graph, making the flag a no-op.
         """
-        self._resuming = False
         if not self.config.get("checkpoint_enabled"):
+            self._resuming = False
             return None
-        signature = self._run_signature(asset_type, portfolio)
-        self._checkpointer_ctx = get_checkpointer(self.config["data_cache_dir"], company_name)
-        saver = self._checkpointer_ctx.__enter__()
-        self.graph = self.workflow.compile(checkpointer=saver)
-
-        step = checkpoint_step(
-            self.config["data_cache_dir"], company_name, str(trade_date), signature
-        )
+        with ExitStack() as stack:
+            guard = getattr(self, "_checkpoint_guard", None)
+            if guard is not None:
+                if not guard.acquire(blocking=False):
+                    raise CheckpointLockError("This graph instance already has an active checkpoint run.")
+                stack.callback(guard.release)
+            elif getattr(self, "_checkpointer_ctx", None) is not None:
+                raise CheckpointLockError("This graph instance already has an active checkpoint run.")
+            tid = thread_id(company_name, str(trade_date), self._run_signature(asset_type, portfolio))
+            cache_dir = self.config["data_cache_dir"]
+            stack.enter_context(checkpoint_run_lock(cache_dir, company_name, tid))
+            # On teardown close SQLite, restore the original graph, then release the run locks.
+            stack.callback(setattr, self, "graph", getattr(self, "graph", None))
+            saver = stack.enter_context(get_checkpointer(cache_dir, company_name, lock_held=True))
+            compiled = self.workflow.compile(checkpointer=saver)
+            checkpoint = saver.get_tuple({"configurable": {"thread_id": tid}})
+            step = checkpoint.metadata.get("step") if checkpoint is not None else None
+            self.graph = compiled
+            self._checkpoint_address = (Path(cache_dir).resolve(), company_name.upper(), tid)
+            self._checkpointer_ctx = stack.pop_all()
         self._resuming = step is not None
         if step is not None:
             logger.info("Resuming from step %d for %s on %s", step, company_name, trade_date)
         else:
             logger.info("Starting fresh for %s on %s", company_name, trade_date)
-        return thread_id(company_name, str(trade_date), signature)
+        return tid
+
+    @property
+    def resuming(self) -> bool:
+        return self._resuming
 
     def checkpoint_input(self, init_state):
         """The value to stream/invoke: ``None`` to resume an existing checkpoint,
@@ -230,27 +274,30 @@ class TradingAgentsGraph:
 
     def end_checkpoint(self):
         """Restore the plain uncheckpointed graph after a checkpointed run."""
-        if self._checkpointer_ctx is not None:
-            self._checkpointer_ctx.__exit__(None, None, None)
-            self._checkpointer_ctx = None
-            self.graph = self.workflow.compile()
+        stack = getattr(self, "_checkpointer_ctx", None)
+        self._checkpointer_ctx = None
+        self._checkpoint_address = None
         self._resuming = False
+        if stack is not None:
+            stack.close()
 
     @contextmanager
     def checkpoint_scope(self, company_name, trade_date, asset_type: str = "stock", portfolio=None):
         """Context-manager form of begin/end_checkpoint for the propagate path."""
+        tid = self.begin_checkpoint(company_name, trade_date, asset_type, portfolio)
         try:
-            yield self.begin_checkpoint(company_name, trade_date, asset_type, portfolio)
+            yield tid
         finally:
             self.end_checkpoint()
 
     def clear_checkpoint_on_success(self, company_name, trade_date, asset_type: str = "stock", portfolio=None):
         """Drop a completed run's checkpoint so a later run starts fresh (#1249)."""
         if self.config.get("checkpoint_enabled"):
-            clear_checkpoint(
-                self.config["data_cache_dir"], company_name, str(trade_date),
-                self._run_signature(asset_type, portfolio),
-            )
+            signature = self._run_signature(asset_type, portfolio)
+            cache_dir = self.config["data_cache_dir"]
+            address = (Path(cache_dir).resolve(), company_name.upper(), thread_id(company_name, str(trade_date), signature))
+            lock_options = {"lock_held": True} if getattr(self, "_checkpoint_address", None) == address else {}
+            clear_checkpoint(cache_dir, company_name, str(trade_date), signature, **lock_options)
 
     def run_settings(self) -> dict:
         """What produces this graph's runs, for the saved report and state log.
@@ -259,20 +306,39 @@ class TradingAgentsGraph:
         local paths are never recorded.
         """
         cfg = self.config
-        return {
+        settings = {
             "version": tradingagents.__version__,
             "llm_provider": cfg.get("llm_provider"),
             "deep_think_provider": tier_provider(cfg, "deep") if cfg.get("llm_provider") else None,
             "deep_think_llm": cfg.get("deep_think_llm"),
             "quick_think_provider": tier_provider(cfg, "quick") if cfg.get("llm_provider") else None,
             "quick_think_llm": cfg.get("quick_think_llm"),
-            "analysts": list(self.selected_analysts),
+            "analysts": list(getattr(self, "selected_analysts", [])),
             "max_debate_rounds": cfg.get("max_debate_rounds"),
             "max_risk_discuss_rounds": cfg.get("max_risk_discuss_rounds"),
             "output_language": cfg.get("output_language"),
+            "benchmark_ticker": cfg.get("benchmark_ticker"),
+            "execution": dict(cfg.get("execution") or {}),
+            "investor_profile": dict(cfg.get("investor_profile") or {}),
             "data_vendors": dict(cfg.get("data_vendors") or {}),
             "tool_vendors": dict(cfg.get("tool_vendors") or {}),
         }
+        for key in ("evaluation_horizon_days", "max_position_weight", "benchmark_expected_return", "benchmark_history_years", "sec_earnings_release_enabled", "sec_earnings_release_max_chars",
+                    "metric_reconciliation_enabled", "calibration_enabled", "execution_enabled",
+                    "news_coverage_enabled", "news_recent_days", "news_event_days",
+                    "news_enriched_article_limit", "news_body_max_chars", "related_entities",
+                    "stocktwits_baseline_enabled", "stocktwits_baseline_days", "event_calendar_enabled",
+                    "inflation_yoy_enabled", "prediction_market_min_volume", "max_tool_rounds",
+                    "earnings_remarks_enabled", "earnings_remarks_max_chars", "portfolio_classifications"):
+            if key in cfg:
+                settings[key] = cfg[key]
+        from tradingagents.track_record import code_commit, code_hash, config_hash
+        settings["config_hash"] = config_hash(settings)
+        settings["code_hash"] = code_hash()
+        settings["code_commit"] = code_commit()
+        if cfg.get("report_tool_audit_enabled", False):
+            settings["report_tool_audit_enabled"] = True
+        return settings
 
     def save_reports(self, final_state, ticker, save_path=None, html=True) -> Path:
         """Write the report tree for a completed run, like the CLI does.
@@ -290,21 +356,143 @@ class TradingAgentsGraph:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         return Path(self.config["results_dir"]) / "reports" / f"{safe_ticker_component(ticker)}_{stamp}"
 
-    def create_run_state(self, company_name, trade_date, asset_type: str = "stock", portfolio=None):
+    def create_run_state(
+        self, company_name, trade_date, asset_type: str = "stock", portfolio=None, *, now_utc: datetime | None = None,
+    ):
         """Build a run's initial state; propagate() and the CLI both start here.
 
         Injects the resolved instrument identity for every agent (#814). The
         memory log's lessons are not here: the graph's Memory Log step settles
         and loads them alongside the analysts (see ``_memory_step``).
         """
+        moment = as_utc(now_utc) if now_utc is not None else utc_now()
         trade_date = _validate_trade_date(trade_date)
-        return self.propagator.create_initial_state(
+        if asset_type == "stock":
+            from tradingagents.agents.context import is_etf_instrument
+            if is_etf_instrument(company_name, self.config):
+                asset_type = "etf"
+        if portfolio is None and self.config.get("portfolio") is not None:
+            from tradingagents.portfolio import PortfolioContext
+            portfolio = PortfolioContext.model_validate(self.config["portfolio"])
+        cap = self.config.get("max_position_weight")
+        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, (float, int)) or not 0 <= cap <= 1):
+            raise ValueError("max_position_weight must be null or a fraction between 0 and 1")
+        from tradingagents.execution import ExecutionConfig
+        ExecutionConfig.model_validate(self.config.get("execution") or {})
+        position = portfolio.position_in(company_name) if portfolio is not None else None
+        current_quantity = (
+            position.quantity if position is not None else (0.0 if portfolio is not None else None)
+        )
+        execution = self.config.get("execution", {})
+        execution_context = (
+            "Execution constraints: " + ", ".join(f"{key}={value}" for key, value in execution.items())
+            + (f"; current quantity={current_quantity:g}" if current_quantity is not None else "; current quantity=not supplied")
+            + "; investor profile: " + ", ".join(
+                f"{key}={value}" for key, value in (self.config.get("investor_profile") or {}).items() if key != "horizon"
+            )
+        )
+        state = self.propagator.create_initial_state(
             company_name,
             trade_date,
             asset_type=asset_type,
             instrument_context=self.resolve_instrument_context(company_name, asset_type, trade_date),
             portfolio_context=portfolio.render(company_name) if portfolio is not None else "",
+            current_position_quantity=current_quantity,
+            execution_config=execution,
         )
+        from tradingagents.agents.context import build_run_context
+        from tradingagents.benchmark import benchmark_estimate, render_benchmark
+        from tradingagents.dataflows.portfolio_valuation import (
+            latest_price,
+            render_valuation,
+            stock_look_through_exposure,
+            value_portfolio,
+        )
+        with run_config(self.config):
+            valuation = value_portfolio(portfolio, trade_date, self.config, now_utc=moment) if portfolio else {}
+            if valuation:
+                held = next((row for row in valuation["positions"]
+                             if row["ticker"].upper() == company_name.upper()), {})
+                valuation["instrument_price"] = held.get("price")
+                if valuation["instrument_price"] is None:
+                    with suppress(Exception):
+                        valuation["instrument_price"] = latest_price(company_name, trade_date, now_utc=moment)["price"]
+            from tradingagents.dataflows.reference_price import get_reference_price
+
+            reference = get_reference_price(company_name, trade_date, now_utc=moment)
+            if reference.price is None or not math.isfinite(reference.price) or reference.price <= 0:
+                raise ValueError(
+                    f"No reference price for {company_name} on {trade_date}: no valid completed daily close "
+                    f"from any vendor (got {reference.price!r}). Check the ticker symbol."
+                )
+            from tradingagents.compute.risk import compute_single_asset_diagnostics
+            from tradingagents.dataflows.adjusted_series import load_adjusted_series
+
+            try:
+                series = load_adjusted_series(company_name, trade_date, now_utc=moment, asset_type=asset_type)
+                diagnostics = compute_single_asset_diagnostics(series, series.expected_sessions)
+            except (ValueError, VendorError) as exc:
+                diagnostics = {"status": "unavailable", "reason": str(exc)}
+            except Exception as exc:
+                diagnostics = {"status": "unavailable", "reason": f"Adjusted closes unavailable ({type(exc).__name__})."}
+            if valuation:
+                if reference.price is not None:
+                    valuation["instrument_price"] = reference.price
+                valuation["reference_info"] = reference.as_dict()
+            benchmark = benchmark_estimate(
+                str(trade_date), self.config, target_ticker=company_name,
+                current_position=current_quantity, completed_through=reference.price_date,
+            )
+            stock_exposure = (
+                stock_look_through_exposure(
+                    valuation, company_name, str(trade_date),
+                    output_language=self.config.get("output_language", "zh-CN"),
+                )
+                if asset_type == "stock" and valuation else ""
+            )
+        state["portfolio_valuation"] = valuation
+        state["run_started_at"] = moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        state["run_now_utc"] = moment.isoformat()
+        state["quantitative_diagnostics"] = diagnostics
+        state["reference_price"] = reference.price
+        state["current_price"] = reference.price
+        state["reference_price_info"] = reference.as_dict()
+        from tradingagents.dataflows.reference_price import render_reference_block
+        base_context = state.get("instrument_context") or ""
+        if "Reference price (unified" not in base_context:
+            state["instrument_context"] = (base_context + "\n" + render_reference_block(reference)).strip()
+        state["portfolio_valuation_context"] = render_valuation(valuation) if valuation else "Portfolio not supplied; valuation unavailable."
+        if stock_exposure:
+            state["look_through_context"] = stock_exposure
+            state["portfolio_valuation_context"] += "\n\n" + stock_exposure
+        state["benchmark_estimate"] = benchmark
+        state["evaluation_horizon_days"] = self.config.get("evaluation_horizon_days", 60)
+        state["output_language"] = self.config.get("output_language", "zh-CN")
+        state["run_context"] = build_run_context(self.config, state["portfolio_valuation_context"], render_benchmark(benchmark))
+        state["run_id"] = uuid.uuid4().hex
+        try:
+            from tradingagents.dataflows.event_calendar import get_event_calendar
+            with run_config(self.config):
+                state["event_calendar"] = get_event_calendar(
+                    company_name, str(trade_date),
+                    (self.config.get("related_entities") or {}).get(company_name.upper(), []),
+                )
+        except Exception as exc:
+            logger.warning("Event calendar unavailable for %s: %s", company_name, type(exc).__name__)
+            state["event_calendar"] = "Event calendar unavailable."
+
+        from tradingagents.execution import compute_actionable_rungs
+        actionable_rungs = compute_actionable_rungs(
+            current_quantity,
+            current_price=valuation.get("instrument_price") if valuation else None,
+            total_assets=valuation.get("total_assets") if valuation else None,
+            cash=valuation.get("cash") if valuation else None,
+            max_position_weight=self.config.get("max_position_weight"),
+            config=execution,
+        )
+        state["actionable_rungs"] = actionable_rungs
+        state["execution_context"] = execution_context + "\n\n" + actionable_rungs
+        return state
 
     def _memory_step(self, state):
         """The graph's Memory Log step, alongside the analysts (#1428): settle every
@@ -365,24 +553,98 @@ class TradingAgentsGraph:
             logger.warning("No final decision for %s on %s; nothing added to the memory log",
                            company_name, trade_date)
             return
+        self._record_track(company_name, trade_date, final_state)
+        if run_rating(final_state) == "PARSE_ERROR":
+            return
         self.memory_log.store_decision(
             ticker=company_name, trade_date=trade_date, final_trade_decision=decision,
             rating=run_rating(final_state),
         )
 
+    def _record_track(self, ticker, as_of_date, state):
+        if not self.config.get("track_record_enabled", True):
+            return
+        from tradingagents.agents.scenario_math import compute_scenario_metrics
+        from tradingagents.dataflows.vendors.yahoo.ohlcv import load_ohlcv
+        from tradingagents.track_record import append_record
+        valuation = state.get("portfolio_valuation") or {}
+        instrument = next((row for row in valuation.get("positions", [])
+                           if row.get("ticker", "").upper() == ticker.upper()), {})
+        price = instrument.get("price")
+        price_source = instrument.get("source") if price is not None else None
+        if price is None:
+            try:
+                frame = load_ohlcv(ticker, str(as_of_date))
+                frame = frame[frame["Date"].astype(str).str[:10] <= str(as_of_date)]
+                if not frame.empty:
+                    price = float(frame.iloc[-1]["Close"])
+                    price_source = "Yahoo dated OHLCV"
+            except Exception as exc:
+                logger.warning("Track-record price unavailable for %s (%s)", ticker, type(exc).__name__)
+        settings = self.run_settings()
+        order = state.get("final_order") or {}
+        rating = run_rating(state)
+        is_parse_error = (rating == "PARSE_ERROR")
+        action = "PARSE_ERROR" if is_parse_error else order.get("action", "NO_TRADE")
+        decision = state.get("final_decision") or {}
+        scenarios = decision.get("scenarios") or []
+        reference_price = decision.get("reference_price")
+        metrics = {} if is_parse_error else compute_scenario_metrics(
+            scenarios, reference_price, state.get("benchmark_estimate"))
+        append_record(self.config.get("track_record_path") or
+                      str(Path(self.config.get("results_dir") or
+                               str(Path(self.config.get("memory_log_path", "/tmp/tradingagents-memory.md")).parent))
+                          / "runs" / "track_record.jsonl"), {
+            "run_id": state.get("run_id") or uuid.uuid4().hex,
+            "ticker": ticker, "as_of_date": str(as_of_date), "price": price,
+            "rating": rating, "action": action,
+            "current_quantity": state.get("current_position_quantity"),
+            # Upstream raw ratings, not aligned to the position; None when unreadable, never Hold.
+            "research_rating": (state.get("research_target") or {}).get("rating")
+            or extract_rating(state.get("investment_plan")),
+            "trader_rating": (state.get("trader_order") or {}).get("rating")
+            or extract_rating(state.get("trader_investment_plan")),
+            "target": {key: (state.get("final_decision") or {}).get(key)
+                       for key in ("target_type", "target_value")},
+            "status": "PARSE_ERROR" if is_parse_error else "OK",
+            "horizon_days": (state.get("final_decision") or {}).get("horizon_days"),
+            "rounding_affected": order.get("rounding_affected"),
+            "order_quantity": order.get("order_quantity"),
+            "intended_delta": order.get("intended_delta") or state.get("intended_delta"),
+            "effective_action": order.get("effective_action") or state.get("effective_action"),
+            "price_source": price_source or "unavailable",
+            "benchmark": self.config.get("benchmark_ticker") or "QQQ",
+            "benchmark_estimate": state.get("benchmark_estimate", {}),
+            "horizon": state.get("final_time_horizon") or self.config.get("investor_profile", {}).get("horizon"),
+            "version": settings["version"], "config_hash": settings["config_hash"],
+            "code_hash": settings["code_hash"], "code_commit": settings["code_commit"],
+            "forecast": {
+                "reference_price": reference_price,
+                "scenarios": [{key: scenario.get(key) for key in
+                               ("name", "probability", "price_low", "price_high")}
+                              for scenario in scenarios],
+                "expected_return": metrics.get("expected_return"),
+                "excess_vs_cash": metrics.get("excess_vs_cash"),
+                "method": metrics.get("method"),
+                "scenario_stats": metrics.get("scenario_stats"),
+                "benchmark_expected_return": metrics.get("cash_yield") if metrics.get("primary_is_cash")
+                else metrics.get("primary_benchmark_return"),
+                "excess_vs_benchmark": metrics.get(metrics.get("primary_excess_key")),
+            },
+        })
+
     def _run_graph(self, company_name, trade_date, asset_type: str = "stock",
                    checkpoint_thread_id: str | None = None, portfolio=None):
         """Execute the graph and write the resulting state to disk and memory log."""
-        init_agent_state = self.create_run_state(company_name, trade_date, asset_type, portfolio)
+        graph_input = None if self._resuming else self.create_run_state(company_name, trade_date, asset_type, portfolio)
         args = self.propagator.get_graph_args()
 
         # Inject the checkpoint thread_id (from checkpoint_scope) so the same
         # ticker+date+graph-shape resumes; a different one starts fresh (#1089).
         if checkpoint_thread_id is not None:
             args.setdefault("config", {}).setdefault("configurable", {})["thread_id"] = checkpoint_thread_id
+            args["durability"] = "sync"
 
-        # None resumes an existing checkpoint; init_agent_state starts fresh (#1249).
-        graph_input = self.checkpoint_input(init_agent_state)
         if self.debug:
             # A state repeats the messages before it, so each prints once (#1027).
             final_state, printed = {}, set()
@@ -416,6 +678,9 @@ class TradingAgentsGraph:
         and reports come from their own finished steps ("tasks") as they happen.
         """
         args = {**args, "stream_mode": ["values", "tasks"]}
+        configurable = (args.get("config") or {}).get("configurable") or {}
+        if self.config.get("checkpoint_enabled") or configurable.get("thread_id"):
+            args["durability"] = "sync"
         # The graph's own config serves every tool call, as in propagate(), even
         # when the process-wide config has changed since. Each step runs in the
         # run's context, so the caller keeps its own between steps.
@@ -427,7 +692,7 @@ class TradingAgentsGraph:
                 if namespace:
                     result = chunk.get("result") if mode == "tasks" else None
                     if isinstance(result, dict):
-                        report = {k: v for k, v in result.items() if k != "messages" and v}
+                        report = {k: v for k, v in result.items() if k not in {"messages", "tool_audit_records"} and v}
                         if result.get("messages") or report:
                             yield result.get("messages", []), report or None
                 elif mode == "values":
@@ -462,6 +727,13 @@ class TradingAgentsGraph:
             "investment_plan": final_state["investment_plan"],
             "final_trade_decision": final_state["final_trade_decision"],
             "final_rating": run_rating(final_state),
+            "final_order": final_state.get("final_order", {}),
+            "final_decision": final_state.get("final_decision", {}),
+            "final_parse_error": final_state.get("final_parse_error", ""),
+            "portfolio_valuation": final_state.get("portfolio_valuation", {}),
+            "look_through_context": final_state.get("look_through_context", ""),
+            "benchmark_estimate": final_state.get("benchmark_estimate", {}),
+            "output_language": final_state.get("output_language"),
             "run_settings": self.run_settings(),
         }
 

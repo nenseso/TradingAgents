@@ -184,6 +184,11 @@ def _structured_trader_llm(captured: dict, proposal: TraderProposal | None = Non
             action=TraderAction.BUY,
             reasoning="Strong setup.",
         )
+    from tests.decision_fixtures import decision_for
+    from tradingagents.agents.schemas import TraderDecisionContract
+    proposal = decision_for(TraderDecisionContract, rating=proposal.action.value,
+                           reasoning=proposal.reasoning, entry_price=proposal.entry_price,
+                           stop_loss=proposal.stop_loss, position_sizing=proposal.position_sizing)
     structured = MagicMock()
     structured.invoke.side_effect = lambda prompt: (
         captured.__setitem__("prompt", prompt) or proposal
@@ -226,9 +231,9 @@ class TestTraderAgent:
         trader = create_trader(llm)
         result = trader(_make_trader_state())
         plan = result["trader_investment_plan"]
-        assert "**Action**: Buy" in plan
+        assert "**Rating**: Buy" in plan
         assert "**Entry Price**: 189.5" in plan
-        assert "FINAL TRANSACTION PROPOSAL: **BUY**" in plan
+        assert result["trader_decision"]["target_type"] == "delta_pct"
         # The same rendered markdown is also added to messages for downstream agents.
         assert plan in result["messages"][0].content
 
@@ -239,7 +244,7 @@ class TestTraderAgent:
         trader(_make_trader_state())
         # The investment plan is in the user message of the captured prompt.
         prompt = captured["prompt"]
-        assert any("Proposed Investment Plan" in m["content"] for m in prompt)
+        assert "Proposed Investment Plan" in prompt[1].content
 
     def test_prompt_includes_market_report_for_price_levels(self):
         # #1167: the Trader must see the technical market report so entry/stop
@@ -247,8 +252,7 @@ class TestTraderAgent:
         captured = {}
         trader = create_trader(_structured_trader_llm(captured))
         trader(_make_trader_state())
-        user = " ".join(m["content"] for m in captured["prompt"] if m["role"] == "user")
-        system = " ".join(m["content"] for m in captured["prompt"] if m["role"] == "system")
+        system, user = (message.content for message in captured["prompt"])
         assert "Technical Market Report:" in user
         assert "14-day ATR 4.2" in user            # the actual report content reached the Trader
         assert "support $178, resistance $196" in user
@@ -261,7 +265,7 @@ class TestTraderAgent:
         state = _make_trader_state()
         state["market_report"] = ""
         create_trader(_structured_trader_llm(captured))(state)
-        text = " ".join(m["content"] for m in captured["prompt"])
+        text = " ".join(message.content for message in captured["prompt"])
         assert "Technical Market Report:" not in text
         assert "Ground concrete price levels" not in text
         assert "Proposed Investment Plan" in text  # still present
@@ -276,7 +280,8 @@ class TestTraderAgent:
         llm.invoke.return_value = MagicMock(content=plain_response)
         trader = create_trader(llm)
         result = trader(_make_trader_state())
-        assert result["trader_investment_plan"] == plain_response
+        assert "PARSE_ERROR" in result["trader_investment_plan"]
+        assert llm.invoke.called
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +309,10 @@ def _structured_rm_llm(captured: dict, plan: ResearchPlan | None = None):
             rationale="Balanced view across both sides.",
             strategic_actions="Hold current position; reassess after earnings.",
         )
+    from tests.decision_fixtures import decision_for
+    from tradingagents.agents.schemas import ResearchDecisionContract
+    plan = decision_for(ResearchDecisionContract, rating=plan.recommendation.value,
+                        rationale=plan.rationale, strategic_actions=plan.strategic_actions)
     structured = MagicMock()
     structured.invoke.side_effect = lambda prompt: (
         captured.__setitem__("prompt", prompt) or plan
@@ -326,9 +335,9 @@ class TestResearchManagerAgent:
         rm = create_research_manager(llm)
         result = rm(_make_rm_state())
         ip = result["investment_plan"]
-        assert "**Recommendation**: Overweight" in ip
-        assert "**Rationale**: Bull case" in ip
-        assert "**Strategic Actions**: Build position" in ip
+        assert "**Rating**: Overweight" in ip
+        assert "Bull case" in ip
+        assert "Build position" in ip
 
     def test_prompt_uses_5_tier_rating_scale(self):
         """The RM prompt must list all five tiers so the schema enum matches user expectations."""
@@ -336,7 +345,7 @@ class TestResearchManagerAgent:
         llm = _structured_rm_llm(captured)
         rm = create_research_manager(llm)
         rm(_make_rm_state())
-        prompt = captured["prompt"]
+        prompt = captured["prompt"][0].content
         for tier in ("Buy", "Overweight", "Hold", "Underweight", "Sell"):
             assert f"**{tier}**" in prompt, f"missing {tier} in prompt"
 
@@ -347,7 +356,8 @@ class TestResearchManagerAgent:
         llm.invoke.return_value = MagicMock(content=plain_response)
         rm = create_research_manager(llm)
         result = rm(_make_rm_state())
-        assert result["investment_plan"] == plain_response
+        assert "PARSE_ERROR" in result["investment_plan"]
+        assert llm.invoke.called
 
 
 # ---------------------------------------------------------------------------

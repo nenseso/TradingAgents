@@ -138,8 +138,8 @@ def test_a_yfinance_news_failure_is_a_vendor_error_not_a_report(func, args):
     from tradingagents.dataflows.errors import VendorError
     from tradingagents.dataflows.vendors.yahoo import news as yahoo_news
 
-    target = "Ticker" if "global" not in func else "Search"
-    with mock.patch.object(yahoo_news.yf, target, side_effect=RuntimeError("yahoo hiccup")), \
+    with mock.patch.object(yahoo_news.yf, "Ticker", side_effect=RuntimeError("yahoo hiccup")), \
+            mock.patch.object(yahoo_news.yf, "Search", side_effect=RuntimeError("yahoo hiccup")), \
             pytest.raises(VendorError):
         getattr(yahoo_news, func)(*args)
 

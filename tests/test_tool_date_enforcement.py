@@ -8,8 +8,10 @@ model-visible schema.
 
 from __future__ import annotations
 
+from datetime import datetime
 from unittest import mock
 
+import pandas as pd
 import pytest
 from langchain_core.messages import AIMessage
 from langgraph.graph import END, START, MessagesState, StateGraph
@@ -57,10 +59,14 @@ DATED_TOOLS = [
     tools.get_balance_sheet,
     tools.get_cashflow,
     tools.get_income_statement,
+    tools.get_latest_earnings_release,
+    tools.get_news_coverage,
+    tools.get_event_calendar,
     tools.get_news,
     tools.get_global_news,
     tools.get_indicators,
     tools.get_macro_indicators,
+    tools.reconcile_fundamental_metrics,
     tools.get_verified_market_snapshot,
 ]
 
@@ -75,6 +81,9 @@ INSTRUMENT_TOOLS = [
     tools.get_stock_data, tools.get_indicators, tools.get_verified_market_snapshot,
     tools.get_fundamentals, tools.get_balance_sheet, tools.get_cashflow,
     tools.get_income_statement, tools.get_news, tools.get_insider_transactions,
+    tools.get_latest_earnings_release,
+    tools.get_news_coverage,
+    tools.get_event_calendar,
 ]
 
 
@@ -128,7 +137,8 @@ def test_future_curr_date_from_the_model_is_clamped():
 @pytest.mark.unit
 def test_future_window_from_the_model_is_clamped():
     args = _run(tools.get_stock_data, {"start_date": "2026-08-01", "end_date": "2026-09-14"}, tools)
-    assert args == ("get_stock_data", "NVDA", "2026-08-01", TRADE_DATE)
+    # The run is dated in the past, so it ends on the session before TRADE_DATE.
+    assert args == ("get_stock_data", "NVDA", "2026-08-01", "2026-08-13")
 
 
 @pytest.mark.unit
@@ -202,3 +212,75 @@ def test_propagate_rejects_a_future_date(monkeypatch):
     monkeypatch.setattr(tg, "get_current_date", lambda: "2026-09-10")
     with pytest.raises(ValueError, match="future"):
         object.__new__(tg.TradingAgentsGraph).propagate("AAPL", "2026-09-11")
+
+
+# --- the run's reference session ---------------------------------------------------
+
+PRICE_TOOLS = [tools.get_stock_data, tools.get_indicators, tools.get_verified_market_snapshot]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tool", PRICE_TOOLS, ids=lambda tool: tool.name)
+def test_t16a_frozen_clock_is_hidden_and_injected_by_tool_node(monkeypatch, tool):
+    from tradingagents.agents.state import AgentState
+
+    assert "run_now_utc" not in tool.tool_call_schema.model_json_schema()["properties"]
+    frozen = "2026-11-27T17:30:00+00:00"
+    reference = mock.Mock(return_value=mock.Mock(price_date="2026-11-25"))
+    snapshot = mock.Mock(return_value="ok")
+    monkeypatch.setattr(tools, "get_reference_price", reference)
+    monkeypatch.setattr(tools, "build_verified_market_snapshot", snapshot)
+    monkeypatch.setattr(tools, "route_to_vendor", mock.Mock(return_value="ok"))
+    graph = StateGraph(AgentState)
+    graph.add_node("tools", ToolNode([tool]))
+    graph.add_edge(START, "tools")
+    graph.add_edge("tools", END)
+
+    args = {
+        tools.get_stock_data.name: {"start_date": "2026-10-01", "end_date": "2026-11-27"},
+        tools.get_indicators.name: {"indicator": "rsi", "curr_date": "2026-11-27"},
+        tools.get_verified_market_snapshot.name: {"curr_date": "2026-11-27"},
+    }[tool.name]
+    args["run_now_utc"] = "2026-11-27T19:00:00+00:00"
+    graph.compile().invoke({
+        "messages": [AIMessage("", tool_calls=[{"name": tool.name, "args": args, "id": "frozen"}])],
+        "trade_date": "2026-11-27", "company_of_interest": "ACME", "run_now_utc": frozen,
+    })
+
+    expected = datetime.fromisoformat(frozen)
+    if tool == tools.get_verified_market_snapshot:
+        snapshot.assert_called_once_with("ACME", "2026-11-27", 30, now_utc=expected)
+    else:
+        reference.assert_called_once_with("ACME", "2026-11-27", now_utc=expected)
+        date_argument = -1 if tool == tools.get_stock_data else 3
+        assert tools.route_to_vendor.call_args.args[date_argument] == "2026-11-25"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("frozen, last_bar", [
+    ("2026-11-08T16:00:00+00:00", "2026-11-05"),
+    ("2026-11-06T17:00:00+00:00", "2026-11-05"),
+    ("2026-11-06T22:00:00+00:00", "2026-11-06"),
+])
+def test_price_tools_end_on_the_snapshot_reference_session(monkeypatch, frozen, last_bar):
+    from tradingagents.dataflows import reference_price as refmod
+    from tradingagents.dataflows.vendors.yahoo import snapshot
+
+    closes = [100.0, 105.0, 109.0]
+    bars = pd.DataFrame({"Date": pd.to_datetime(["2026-11-04", "2026-11-05", "2026-11-06"]),
+                         "Open": closes, "High": closes, "Low": closes, "Close": closes,
+                         "Volume": [1_000_000] * 3})
+    refmod.clear_reference_cache()
+    monkeypatch.setattr(refmod, "_series", lambda ticker, as_of_date, **options: bars)
+    monkeypatch.setattr(snapshot, "load_ohlcv", lambda symbol, as_of_date, **options: bars)
+    options = {"trade_date": "2026-11-06", "run_now_utc": frozen}
+    try:
+        with mock.patch.object(tools, "route_to_vendor", return_value="ok") as routed:
+            tools.get_stock_data.func("ACME", "2026-10-01", "2026-11-06", **options)
+            assert routed.call_args.args[-1] == last_bar
+            tools.get_indicators.func("ACME", "rsi", "2026-11-06", **options)
+            assert routed.call_args.args[3] == last_bar
+        report = tools.get_verified_market_snapshot.func("ACME", "2026-11-06", **options)
+        assert f"Latest completed trading row used: {last_bar}" in report
+    finally:
+        refmod.clear_reference_cache()

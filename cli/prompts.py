@@ -388,7 +388,9 @@ def _llm_provider_table() -> list[tuple[str, str, str | None]]:
         ("OpenAI", "openai", "https://api.openai.com/v1"),
         ("Google", "google", None),
         ("Anthropic", "anthropic", "https://api.anthropic.com/"),
-        ("ChatGPT (Plus or Pro plan)", "chatgpt", "https://api.openai.com/v1"),
+        ("ChatGPT (eligible plan)", "chatgpt", "https://api.openai.com/v1"),
+        ("Claude Code (Claude subscription)", "claude_code", None),
+        ("Codex (ChatGPT plan, incl. Business)", "codex", None),
         ("xAI", "xai", "https://api.x.ai/v1"),
         ("DeepSeek", "deepseek", "https://api.deepseek.com"),
         ("Qwen", "qwen", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
@@ -753,7 +755,8 @@ def ask_output_language(default=None) -> str:
     one entered last time is free text, which the menu cannot preselect.
     """
     choices = [
-        questionary.Choice("English (default)", "English"),
+        questionary.Choice("Chinese 简体中文 (default)", "zh-CN"),
+        questionary.Choice("English", "English"),
         questionary.Choice("Chinese (中文)", "Chinese"),
         questionary.Choice("Japanese (日本語)", "Japanese"),
         questionary.Choice("Korean (한국어)", "Korean"),
@@ -769,7 +772,7 @@ def ask_output_language(default=None) -> str:
     choice = questionary.select(
         "Select Output Language:",
         choices=choices,
-        default=_matching_choice([(c.title, c.value) for c in choices], default),
+        default=_matching_choice([(c.title, c.value) for c in choices], default or "zh-CN"),
         style=questionary.Style([
             ("selected", "fg:yellow noinherit"),
             ("highlighted", "fg:yellow noinherit"),
@@ -780,11 +783,11 @@ def ask_output_language(default=None) -> str:
     # Output language has a sensible default, so a cancel falls back to English
     # rather than exiting the run (unlike the required model/provider prompts).
     if choice is None:
-        return "English"
+        return "zh-CN"
     if choice == "custom":
         return (questionary.text(
             "Enter language name (e.g. Turkish, Vietnamese, Thai, Indonesian):",
             validate=lambda x: len(x.strip()) > 0 or "Please enter a language name.",
-        ).ask() or "").strip() or "English"
+        ).ask() or "").strip() or "zh-CN"
 
     return choice

@@ -355,3 +355,76 @@ def test_a_figure_under_a_million_is_not_printed_as_zero(monkeypatch):
                         lambda url: TICKER_MAP if "company_tickers" in url else facts)
 
     assert _table(sec_edgar.get_income_statement("AAPL", "annual", "2026-03-01"))[1]["Revenue"] == ["-0.0250", "0.303"]
+
+
+@pytest.mark.unit
+def test_earnings_release_is_selected_by_item_and_exhibit_metadata(monkeypatch, tmp_path):
+    from tradingagents.dataflows.vendors import sec_filings
+
+    submissions = {
+        "filings": {"recent": {
+            "accessionNumber": ["0000320193-26-000001", "0000320193-26-000002"],
+            "filingDate": ["2026-01-10", "2026-04-10"],
+            "form": ["8-K", "8-K"],
+            "items": ["2.02, 9.01", "8.01"],
+            "primaryDocument": ["one.htm", "two.htm"],
+        }}
+    }
+    index = {"directory": {"item": [
+        {"name": "exhibit.htm", "type": "EX-99.1", "description": "Results"},
+    ]}}
+    monkeypatch.setattr(sec_edgar, "get_config", lambda: {"data_cache_dir": str(tmp_path)})
+    monkeypatch.setattr(sec_filings, "get_config", lambda: {"data_cache_dir": str(tmp_path), "sec_earnings_release_max_chars": 30000})
+    monkeypatch.setattr(sec_edgar, "cik_for", lambda ticker: "0000320193")
+    monkeypatch.setattr(sec_filings, "_cached_json", lambda url, name, max_age_seconds=None: submissions if "submissions" in url else index)
+    monkeypatch.setattr(sec_filings, "_fetch_text", lambda url, name: "<html><body><h1>Guidance</h1><p>Revenue outlook.</p></body></html>")
+
+    out = sec_filings.get_latest_earnings_release("AAPL", "2026-02-01")
+
+    assert "Filed: 2026-01-10" in out
+    assert "Revenue outlook." in out
+    assert "2026-04-10" not in out
+
+
+@pytest.mark.unit
+def test_latest_earnings_release_date_is_the_most_recent_filing(monkeypatch, tmp_path):
+    from tradingagents.agents.analysts.sentiment_analyst import get_latest_earnings_release_date
+    from tradingagents.dataflows.vendors import sec_filings
+
+    dates = ["2025-02-04", "2025-10-29", "2026-02-04", "2026-10-28", "2026-11-20"]
+    submissions = {"filings": {"recent": {
+        "accessionNumber": [f"0001652044-26-00000{i}" for i in range(len(dates))],
+        "filingDate": dates,
+        "form": ["8-K"] * len(dates),
+        "items": ["2.02, 9.01"] * len(dates),
+        "primaryDocument": ["r.htm"] * len(dates),
+    }}}
+    index = {"directory": {"item": [{"name": "ex991.htm", "type": "EX-99.1", "description": "Results"}]}}
+    def fake(url, name, max_age_seconds=None):
+        return submissions if "submissions" in url else index
+    monkeypatch.setattr(sec_edgar, "get_config", lambda: {"data_cache_dir": str(tmp_path)})
+    monkeypatch.setattr(sec_edgar, "cik_for", lambda ticker: "0001652044")
+    # Both lookups: the old same-quarter path answered 2026-02-04 from this data.
+    monkeypatch.setattr(sec_edgar, "_cached_json", fake)
+    monkeypatch.setattr(sec_filings, "_cached_json", fake)
+
+    assert get_latest_earnings_release_date("GOOGL", "2026-11-11") == "2026-10-28"
+    monkeypatch.setattr(sec_edgar, "cik_for", lambda ticker: None)
+    assert get_latest_earnings_release_date("GOOGL", "2026-11-11") is None
+
+
+@pytest.mark.unit
+def test_earnings_release_preserves_tables_and_bounds_context():
+    from tradingagents.dataflows.vendors.sec_filings import _bounded_text, _to_blocks
+
+    html = """
+    <html><body><h1>Highlights</h1><p>Revenue guidance.</p>
+    <table><tr><th>Metric</th><th>Value</th></tr><tr><td>FCF</td><td>100</td></tr></table>
+    </body></html>
+    """
+    text = _bounded_text(_to_blocks(html), 1000)
+
+    assert "Revenue guidance." in text
+    assert "| Metric | Value |" in text
+    assert "| FCF | 100 |" in text
+    assert len(text) <= 1000

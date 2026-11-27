@@ -16,13 +16,33 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_DEEP_THINK_BACKEND_URL":    "deep_think_backend_url",
     "TRADINGAGENTS_QUICK_THINK_BACKEND_URL":   "quick_think_backend_url",
     "TRADINGAGENTS_LLM_BACKEND_URL":      "backend_url",
+    "TRADINGAGENTS_SEC_EARNINGS_RELEASE_ENABLED": "sec_earnings_release_enabled",
+    "TRADINGAGENTS_SEC_EARNINGS_RELEASE_MAX_CHARS": "sec_earnings_release_max_chars",
+    "TRADINGAGENTS_METRIC_RECONCILIATION_ENABLED": "metric_reconciliation_enabled",
+    "TRADINGAGENTS_NEWS_COVERAGE_ENABLED": "news_coverage_enabled",
+    "TRADINGAGENTS_CALIBRATION_ENABLED": "calibration_enabled",
+    "TRADINGAGENTS_EVALUATION_HORIZON_DAYS": "evaluation_horizon_days",
+    "TRADINGAGENTS_MAX_POSITION_WEIGHT": "max_position_weight",
+    "TRADINGAGENTS_BENCHMARK_EXPECTED_RETURN": "benchmark_expected_return",
+    "TRADINGAGENTS_BENCHMARK_HISTORY_YEARS": "benchmark_history_years",
+    "TRADINGAGENTS_EARNINGS_REMARKS_ENABLED": "earnings_remarks_enabled",
+    "TRADINGAGENTS_EARNINGS_REMARKS_MAX_CHARS": "earnings_remarks_max_chars",
+    "TRADINGAGENTS_STOCKTWITS_DATABASE_PATH": "stocktwits_database_path",
+    "TRADINGAGENTS_EXECUTION_ENABLED": "execution_enabled",
+    "TRADINGAGENTS_PREDICTION_MARKET_MIN_VOLUME": "prediction_market_min_volume",
+    "TRADINGAGENTS_TRACK_RECORD_ENABLED": "track_record_enabled",
+    "TRADINGAGENTS_TRACK_RECORD_PATH": "track_record_path",
+    "TRADINGAGENTS_EARNINGS_OVERRIDES": "earnings_overrides_path",
+    "TRADINGAGENTS_EVENT_CALENDAR_ENABLED": "event_calendar_enabled",
     "TRADINGAGENTS_OUTPUT_LANGUAGE":      "output_language",
     "TRADINGAGENTS_MAX_DEBATE_ROUNDS":    "max_debate_rounds",
     "TRADINGAGENTS_MAX_RISK_ROUNDS":      "max_risk_discuss_rounds",
     "TRADINGAGENTS_MAX_TOOL_ROUNDS":      "max_tool_rounds",
     "TRADINGAGENTS_CHECKPOINT_ENABLED":   "checkpoint_enabled",
+    "TRADINGAGENTS_REPORT_TOOL_AUDIT_ENABLED": "report_tool_audit_enabled",
     "TRADINGAGENTS_BENCHMARK_TICKER":     "benchmark_ticker",
     "TRADINGAGENTS_TEMPERATURE":          "temperature",
+    "TRADINGAGENTS_STREAMING":            "streaming",
     "TRADINGAGENTS_LLM_MAX_RETRIES":      "llm_max_retries",
     "TRADINGAGENTS_MAX_TOKENS":           "max_tokens",
     # Provider-specific reasoning/thinking knobs (None = each provider's own
@@ -31,6 +51,9 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_GOOGLE_THINKING_LEVEL":   "google_thinking_level",
     "TRADINGAGENTS_OPENAI_REASONING_EFFORT": "openai_reasoning_effort",
     "TRADINGAGENTS_ANTHROPIC_EFFORT":        "anthropic_effort",
+    "TRADINGAGENTS_CLAUDE_CODE_PATH":        "claude_code_path",
+    "TRADINGAGENTS_STOP_LOSS_ATR_MULTIPLE":  "stop_loss_atr_multiple",
+    "TRADINGAGENTS_ETF_BENCHMARK":          "etf_benchmark",
 }
 
 
@@ -68,7 +91,10 @@ def _apply_env_overrides(config: dict) -> dict:
         if raw is None or raw == "":
             continue
         try:
-            config[key] = _coerce(raw, config.get(key))
+            if key in {"max_position_weight", "benchmark_expected_return"}:
+                config[key] = None if raw.strip().lower() in {"null", "none"} else float(raw)
+            else:
+                config[key] = _coerce(raw, config.get(key))
         except ValueError as exc:
             raise ValueError(f"Invalid value for {env_var}: {exc}") from exc
     return config
@@ -109,11 +135,17 @@ def build_default_config() -> dict:
         "google_thinking_level": None,      # "high", "minimal", etc.
         "openai_reasoning_effort": None,    # "medium", "high", "low"
         "anthropic_effort": None,           # "high", "medium", "low"
+        # Claude Code CLI for the claude_code provider; None finds `claude` on PATH.
+        "claude_code_path": None,
         # Sampling temperature, forwarded to every provider when set. None leaves
         # each provider at its own default. Lower values reduce run-to-run
         # variation on models that honor it; reasoning models largely ignore it
         # and no setting makes LLM output bit-identical across runs (see README).
         "temperature": None,
+        # Streaming LLM output (SSE / stream: true). When True, the underlying
+        # chat model requests streaming responses so intermediate tokens are sent
+        # over the wire, avoiding reverse-proxy/CDN gateway timeouts (e.g. Cloudflare 524).
+        "streaming": False,
         # SDK retry budget forwarded to every provider chat client. None leaves each
         # provider/SDK at its own default (usually 2). Raise it to ride out bursty
         # 429 throttling on rate-limited deployments instead of aborting a run (#1091).
@@ -126,18 +158,86 @@ def build_default_config() -> dict:
         # Checkpoint/resume: when True, LangGraph saves state after each node
         # so a crashed run can resume from the last successful step.
         "checkpoint_enabled": False,
+        "report_tool_audit_enabled": False,
         # Output language for analyst reports and final decision
-        # Internal agent debate stays in English for reasoning quality
-        "output_language": "English",
+        "output_language": "zh-CN",
         # Debate and discussion settings
         "max_debate_rounds": 1,
-        "max_risk_discuss_rounds": 1,
+        "max_risk_discuss_rounds": 2,
         "max_recur_limit": 100,
         # Rounds of tool calls an analyst may make before it is asked for its report.
         "max_tool_rounds": 20,
+        # Maximum filing text passed to the fundamentals analyst. The source
+        # remains cached in full; this only bounds the LLM context.
+        "inflation_yoy_enabled": True,
+        "prediction_market_liquidity_filter_enabled": True,
+        "prediction_market_min_volume": 10000,
+        "execution_enabled": True,
+        "calibration_enabled": True,
+        "track_record_enabled": True,
+        "track_record_path": None,
+        # Optional JSON list of user-verified earnings dates (ticker/date/timing/
+        # source_url/verified_on). Not a data source on its own: entries are
+        # surfaced as "user-verified" and never as a vendor confirmation.
+        "earnings_overrides_path": None,
+        "metric_reconciliation_enabled": True,
+        "stop_loss_atr_multiple": 2.0,
+        "max_position_weight": None,
+        "evaluation_horizon_days": 60,
+        "benchmark_expected_return": None,
+        "benchmark_history_years": 10,
+        "portfolio_classifications": {
+            "MU": "semiconductor", "NVDA": "semiconductor", "AVGO": "semiconductor",
+            "AMD": "semiconductor", "INTC": "semiconductor", "TSM": "semiconductor",
+            "MRVL": "semiconductor", "SNDK": "semiconductor", "CBRS": "semiconductor",
+            "AAPL": "technology", "MSFT": "technology", "GOOGL": "technology",
+            "GOOG": "technology", "ORCL": "technology", "AMZN": "technology",
+            "BABA": "technology", "META": "technology", "QQQ": "technology",
+            "MCD": "other", "NKE": "other",
+        },
+        "execution": {
+            "allow_fractional": False,
+            "allow_short": False,
+            "rounding": "nearest",
+            "tie_break": "toward_hold",
+        },
+        "investor_profile": {
+            "risk_tolerance": "medium",
+            "horizon": "3-6m",
+            "objective": "growth_with_drawdown_control",
+        },
+        "sec_earnings_release_enabled": True,
+        "earnings_remarks_enabled": True,
+        "earnings_remarks_max_chars": 25000,
+        "issuer_ir_pages": {
+            "MU": "https://investors.micron.com",
+        },
+        "issuer_remarks_urls": {
+            "MU": "https://s25.q4cdn.com/621799436/files/doc_financials/2026/q4/Q4-FY26-Prepared-Remarks.pdf",
+            "GOOGL": "https://abc.xyz/investor/events/event-details/2026/2026-Q3-Earnings-Call-2026-Ujou16CTw9/",
+            "GOOG": "https://abc.xyz/investor/events/event-details/2026/2026-Q3-Earnings-Call-2026-Ujou16CTw9/",
+        },
+        "earnings_release_history": {},
+        "exchange_holidays": [],
+        "stocktwits_database_path": None,
+        "sec_earnings_release_max_chars": 30_000,
         # News / data fetching parameters
         # Increase for longer lookback strategies or to broaden macro coverage;
         # decrease to reduce token usage in agent prompts.
+        "news_coverage_enabled": True,
+        "news_recent_days": 7,
+        "news_event_days": 60,
+        "news_enriched_article_limit": 8,
+        "news_body_max_chars": 4000,
+        "news_context_max_chars": 40000,
+        "news_fetch_body": True,
+        "related_entities": {},
+        "event_calendar_enabled": True,
+        "event_calendar": {},
+        "stocktwits_enabled": True,
+        "stocktwits_baseline_enabled": True,
+        "stocktwits_baseline_days": [90, 180],
+        "stocktwits_max_retries": 3,
         "news_article_limit": 20,             # max articles per ticker (ticker-news)
         "global_news_article_limit": 10,      # max articles for global/macro news
         "global_news_lookback_days": 7,       # macro news lookback window
@@ -156,12 +256,12 @@ def build_default_config() -> dict:
         # routed to vendors you didn't choose. For ordered fallback, list several,
         # e.g. "yfinance,alpha_vantage". "default" uses all available vendors.
         "data_vendors": {
-            "core_stock_apis": "yfinance",       # Options: alpha_vantage, yfinance
-            "technical_indicators": "yfinance",  # Options: alpha_vantage, yfinance
+            "core_stock_apis": "alpha_vantage,yfinance",       # Options: alpha_vantage, yfinance
+            "technical_indicators": "alpha_vantage,yfinance",  # Options: alpha_vantage, yfinance
             # Statements come from SEC EDGAR as filed (US filers), then Yahoo; the
-        # overview and insider tools, which SEC EDGAR does not serve, from Yahoo.
-        "fundamental_data": "sec_edgar,yfinance",  # Options: sec_edgar, alpha_vantage, yfinance
-            "news_data": "yfinance",             # Options: alpha_vantage, yfinance
+            # overview and insider tools, which SEC EDGAR does not serve, from Yahoo.
+            "fundamental_data": "sec_edgar,alpha_vantage,yfinance",  # Options: sec_edgar, alpha_vantage, yfinance
+            "news_data": "alpha_vantage,yfinance",             # Options: alpha_vantage, yfinance
             "macro_data": "fred",                # Options: fred (needs FRED_API_KEY)
             "prediction_markets": "polymarket",  # Options: polymarket (keyless)
         },
@@ -172,13 +272,14 @@ def build_default_config() -> dict:
         # Benchmark for alpha calculation in the reflection layer.
         # ``benchmark_ticker`` (when set) overrides the suffix map for all
         # tickers; leave it None to use ``benchmark_map`` for auto-detection
-        # based on the ticker's exchange suffix. SPY remains the US default
-        # so the reflection label keeps reading "Alpha vs SPY" for US tickers
-        # while non-US tickers get their regional index automatically.
+        # based on the ticker's exchange suffix. QQQ is the default explicit
+        # benchmark; set this to None to restore regional benchmark mapping.
         # Trading days from the first close after the analysis date over which a
         # decision's outcome is measured, for reflection and for the backtest figures.
         "holding_period_days": 5,
-        "benchmark_ticker": None,
+        "benchmark_ticker": "QQQ",
+        "etf_benchmark": "SPY",
+        "etf_tickers": ["QQQ", "SPY", "IWM", "DIA", "QQEW", "RSP", "SOXX", "SMH", "XLK", "XLF", "XLE", "VOO", "IVV", "VTI"],
         "benchmark_map": {
             ".NS":  "^NSEI",       # NSE India (Nifty 50)
             ".BO":  "^BSESN",      # BSE India (Sensex)

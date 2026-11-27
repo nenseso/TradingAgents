@@ -1,15 +1,28 @@
-.git
-.venv
-**/.env*
-.claude
-.idea
-.vscode
-.DS_Store
-__pycache__
-*.egg-info
-build
-dist
-results
-eval_results
-Dockerfile
-docker-compose.yml
+# Default-deny: include only package metadata, Python source files, and exact shipped assets.
+# For release images guaranteed free of untracked local files, build from an audited git archive:
+#   git archive --format=tar HEAD | docker build -t tradingagents -
+**
+!pyproject.toml
+!README.md
+!LICENSE
+!tradingagents/*.py
+!tradingagents/**/*.py
+!tradingagents/assets/tauric-logo.svg
+!cli/*.py
+!cli/**/*.py
+!cli/static/welcome.txt
+
+# Block subpaths if any allowed filename happens to be a directory on disk
+pyproject.toml/**
+README.md/**
+LICENSE/**
+**/*.py/**
+tradingagents/assets/tauric-logo.svg/**
+cli/static/welcome.txt/**
+
+# Re-exclude hidden files/directories (e.g. .git, .env*) and Python caches anywhere in the tree
+**/.*
+**/.*/**
+**/__pycache__
+**/__pycache__/**
+**/*.py[cod]

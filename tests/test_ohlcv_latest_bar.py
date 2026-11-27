@@ -14,6 +14,7 @@ anywhere counts as no data and the staleness check judges the rest.
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from types import SimpleNamespace
 
 import pandas as pd
@@ -193,17 +194,19 @@ def test_the_snapshot_does_not_present_a_filled_price_as_reported(monkeypatch, t
         "Close": [100.5, 105.0, 106.0],
         "Volume": [1000000, 1000000, ""],
     })
-    today = pd.Timestamp("2026-05-08 12:00")
+    now_utc = datetime.fromisoformat("2026-05-08T22:00:00+00:00")
+    frame["_request_started_utc"] = now_utc.isoformat()
     monkeypatch.setattr(ohlcv, "get_config", lambda: {"data_cache_dir": str(tmp_path)})
-    monkeypatch.setattr(ohlcv.pd.Timestamp, "today", staticmethod(lambda: today))
     cache = tmp_path / "AAPL-YFin-data.csv"
     cache.write_text(frame.to_csv(index=False))
-    _stamp(cache, today)
+    os.utime(cache, (now_utc.timestamp(), now_utc.timestamp()))
     monkeypatch.setattr(ohlcv.yf, "Ticker", lambda symbol: SimpleNamespace(
         history=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should read the seeded cache"))))
+    from tradingagents.dataflows import reference_price as refmod
+    refmod.clear_reference_cache()
 
-    out = snapshot.build_verified_market_snapshot("AAPL", "2026-05-08", 3)
+    out = snapshot.build_verified_market_snapshot("AAPL", "2026-05-08", 3, now_utc=now_utc)
 
-    row = out.split("Latest verified OHLCV row")[1].split("###")[0]
+    row = out.split("Latest completed OHLCV row")[1].split("###")[0]
     assert "104.50" not in row and "105.50" not in row  # the previous session's numbers
     assert "106.00" in row  # the close the vendor did report

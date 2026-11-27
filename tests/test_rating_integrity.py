@@ -121,6 +121,7 @@ def test_the_cli_says_when_a_run_produced_no_usable_rating(monkeypatch, tmp_path
 
     class _Graph:
         graph = propagator = None
+        resuming = False
 
         def create_run_state(self, *a, **k):
             return {"messages": []}
@@ -192,8 +193,14 @@ def test_a_decision_prompt_states_the_shape_of_its_answer(module, factory, must_
             seen.append(prompt if isinstance(prompt, str) else str(prompt))
             return AIMessage("**Rating**: Hold\n\nnothing to do")
 
-        def with_structured_output(self, *a, **k):
-            raise NotImplementedError  # force the free-text path
+        def with_structured_output(self, schema, **kwargs):
+            from types import SimpleNamespace
+
+            from tests.decision_fixtures import decision_for
+            def invoke(prompt):
+                self.invoke(prompt)
+                return decision_for(schema)
+            return SimpleNamespace(invoke=invoke)
 
     state = {
         "company_of_interest": "NVDA", "trade_date": "2026-08-14", "asset_type": "stock",
@@ -211,8 +218,7 @@ def test_a_decision_prompt_states_the_shape_of_its_answer(module, factory, must_
 
     prompt = " ".join(seen)
     assert "## Output" in prompt, "no output-format section in the prompt"
-    section = prompt.split("## Output", 1)[1]
-    assert f"**{must_name}**" in section, section[:300]
+    assert "target_type" in prompt and "horizon_days" in prompt
 
 
 @pytest.mark.unit
@@ -223,8 +229,8 @@ def test_a_state_without_the_typed_rating_reads_it_from_the_decision():
     from tradingagents.agents.rating import run_rating
 
     assert run_rating({"final_rating": "Hold", "final_trade_decision": "**Rating**: Buy"}) == "Hold"
-    assert run_rating({"final_trade_decision": "**Rating**: Sell\n\nExit."}) == "Sell"
-    assert run_rating({}) == RATING_REVIEW
+    assert run_rating({"final_trade_decision": "**Rating**: Sell\n\nExit."}) == "PARSE_ERROR"
+    assert run_rating({}) == "PARSE_ERROR"
 
 
 @pytest.mark.unit

@@ -19,7 +19,7 @@ def _state(**overrides):
     state = {"trade_date": "2026-09-26",
              "market_report": "# Market view\n\nPrice | Level\n--- | ---\nClose | 181.2\n",
              "news_report": "News text.",
-             "final_trade_decision": "**Rating**: Overweight\n\nAdd on weakness."}
+             "final_trade_decision": "**Rating**: Overweight\n\nAdd on weakness.", "final_rating":"Overweight"}
     state.update(overrides)
     return state
 

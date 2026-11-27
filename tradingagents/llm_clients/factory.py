@@ -49,6 +49,14 @@ def create_llm_client(
         from .bedrock_client import BedrockClient
         return BedrockClient(model, base_url, **kwargs)
 
+    if provider_lower == "claude_code":
+        from .claude_code_client import ClaudeCodeClient
+        return ClaudeCodeClient(model, base_url, **kwargs)
+
+    if provider_lower == "codex":
+        from .codex_client import CodexClient
+        return CodexClient(model, base_url, **kwargs)
+
     from .openai_client import OpenAIClient, is_openai_compatible
     if is_openai_compatible(provider_lower):
         return OpenAIClient(model, base_url, provider=provider_lower, **kwargs)
@@ -88,7 +96,10 @@ def _coerce_max_tokens(value):
 
 
 # Providers that take OpenAI's ``openai_reasoning_effort``.
-REASONING_EFFORT_PROVIDERS = ("openai", "chatgpt")
+REASONING_EFFORT_PROVIDERS = ("openai", "chatgpt", "codex")
+
+# Providers that take Anthropic's ``anthropic_effort``.
+EFFORT_PROVIDERS = ("anthropic", "claude_code")
 
 
 def build_llm_kwargs(config: dict) -> dict[str, Any]:
@@ -106,10 +117,13 @@ def build_llm_kwargs(config: dict) -> dict[str, Any]:
         if reasoning_effort:
             kwargs["reasoning_effort"] = reasoning_effort
 
-    elif provider == "anthropic":
+    elif provider in EFFORT_PROVIDERS:
         effort = config.get("anthropic_effort")
         if effort:
             kwargs["effort"] = effort
+
+    if provider == "claude_code" and config.get("claude_code_path"):
+        kwargs["claude_code_path"] = config["claude_code_path"]
 
     # Sampling temperature is cross-provider: forward it whenever set.
     # float() here so a value coming from a TRADINGAGENTS_TEMPERATURE env
@@ -117,6 +131,12 @@ def build_llm_kwargs(config: dict) -> dict[str, Any]:
     temperature = config.get("temperature")
     if temperature is not None and temperature != "":
         kwargs["temperature"] = float(temperature)
+
+    # Streaming LLM output is cross-provider: forward it when enabled to avoid
+    # intermediate gateway / reverse-proxy idle timeouts (e.g. Cloudflare HTTP 524).
+    streaming = config.get("streaming")
+    if streaming:
+        kwargs["streaming"] = True
 
     # SDK retry budget is cross-provider. Forward it only when explicitly set
     # so each provider keeps its own default (usually 2) otherwise (#1091).

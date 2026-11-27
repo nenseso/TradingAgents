@@ -98,6 +98,11 @@ def _structured_pm_llm(captured: dict, decision: PortfolioDecision | None = None
             executive_summary="Hold the position; await catalyst.",
             investment_thesis="Balanced view; neither side carried the debate.",
         )
+    from tests.decision_fixtures import decision_for
+    from tradingagents.agents.schemas import PortfolioDecisionContract
+    decision = decision_for(PortfolioDecisionContract, rating=decision.rating.value,
+                            executive_summary=decision.executive_summary,
+                            investment_thesis=decision.investment_thesis)
     structured = MagicMock()
     structured.invoke.side_effect = lambda prompt: (
         captured.__setitem__("prompt", prompt) or decision
@@ -793,8 +798,8 @@ class TestPortfolioManagerInjection:
         pm_node = create_portfolio_manager(llm)
         state = _make_pm_state(past_context="[2026-01-05 | NVDA | Buy | +5.0% | +2.0% | 5d]\nGreat call.")
         pm_node(state)
-        assert "Lessons from prior decisions and outcomes" in captured["prompt"]
-        assert "Great call." in captured["prompt"]
+        assert "Lessons from prior decisions and outcomes" in captured["prompt"][-1].content
+        assert "Great call." in captured["prompt"][-1].content
 
     def test_pm_no_past_context_no_section(self):
         """PM prompt omits the lessons section entirely when past_context is empty."""
@@ -803,7 +808,7 @@ class TestPortfolioManagerInjection:
         pm_node = create_portfolio_manager(llm)
         state = _make_pm_state(past_context="")
         pm_node(state)
-        assert "Lessons from prior decisions" not in captured["prompt"]
+        assert "Lessons from prior decisions" not in captured["prompt"][-1].content
 
     def test_pm_returns_rendered_markdown_with_rating(self):
         """The structured PortfolioDecision is rendered to markdown that
@@ -824,8 +829,8 @@ class TestPortfolioManagerInjection:
         assert "**Rating**: Overweight" in md
         assert "**Executive Summary**: Build position gradually" in md
         assert "**Investment Thesis**: AI capex cycle" in md
-        assert "**Price Target**: 215.0" in md
-        assert "**Time Horizon**: 3-6 months" in md
+        assert "**Horizon**: 60 trading sessions" in md or "**Horizon**: 60 个交易日" in md
+        assert result["final_decision"]["horizon_days"] == 60
 
     def test_pm_falls_back_to_freetext_when_structured_unavailable(self):
         """If a provider does not support with_structured_output, the agent
@@ -837,7 +842,8 @@ class TestPortfolioManagerInjection:
         llm.invoke.return_value = MagicMock(content=plain_response)
         pm_node = create_portfolio_manager(llm)
         result = pm_node(_make_pm_state())
-        assert result["final_trade_decision"] == plain_response
+        assert "PARSE_ERROR" in result["final_trade_decision"]
+        assert llm.invoke.called
 
     # get_past_context ordering and limits
 

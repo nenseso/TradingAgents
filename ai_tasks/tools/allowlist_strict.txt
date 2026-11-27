@@ -1,0 +1,69 @@
+# Allowlist for `scan_hardcoded.py --strict`
+#
+# One entry per line, 4 fields (strict mode ignores 3-field entries):
+#   <relative/path.py>::<RULE>::<literal>::<scope>   # justification (required)
+# <scope> is the enclosing function exactly as the scanner prints it in square brackets
+# (<module> for module level), so one entry never covers a whole file.
+#
+# Only structural cases belong here: data-source routing by ETF symbol, share-class merging,
+# parsing sentinels, the equal-weight ETF counterpart, static sector classification, the offline
+# exchange-holiday table, SEC filing-span constants, and LLM-client version gates / token defaults.
+# Never list a price, yield, weight, market cap, threshold, event date or source claim.
+
+# --- Exchange holiday table (rule-based dates; T10 will replace it with rules) -----------------
+tradingagents/dataflows/event_calendar.py::DATE_LITERAL::2026-11-26::compute_trading_calendar_end   # US Thanksgiving: exchange holiday in the offline session counter used when exchange_calendars is unavailable
+tradingagents/dataflows/event_calendar.py::DATE_LITERAL::2026-12-25::compute_trading_calendar_end   # US Christmas Day: fixed-date exchange holiday in the offline session counter
+tradingagents/dataflows/event_calendar.py::DATE_LITERAL::2027-01-01::compute_trading_calendar_end   # US New Year's Day: fixed-date exchange holiday in the offline session counter
+tradingagents/dataflows/event_calendar.py::DATE_LITERAL::2027-01-18::compute_trading_calendar_end   # US MLK Day: third-Monday exchange holiday in the offline session counter
+tradingagents/dataflows/event_calendar.py::DATE_LITERAL::2027-02-15::compute_trading_calendar_end   # US Presidents' Day: third-Monday exchange holiday in the offline session counter
+
+# --- Equal-weight ETF counterpart (breadth is measured against the equal-weight twin) -----------
+tradingagents/dataflows/market_breadth.py::TICKER_BRANCH::QQQ::get_market_breadth   # selects QQEW, the equal-weight counterpart, to measure QQQ breadth
+tradingagents/dataflows/market_breadth.py::TICKER_BRANCH::SPY::get_market_breadth   # selects RSP, the equal-weight counterpart, to measure SPY breadth
+
+# --- Data-source routing: the symbol selects which issuer's holdings feed is read ---------------
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::SPY::get_etf_holdings_with_source   # SPY holdings come from the State Street feed
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::QQQ::get_etf_holdings_with_source   # QQQ holdings come from the Invesco feed
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::QQQ::validate_cross_etf_holdings   # picks SPY as the counterpart ETF for the cross-contamination check
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::SPY::validate_cross_etf_holdings   # picks QQQ as the counterpart ETF, and selects the SPY feed for the comparison
+
+# --- Share-class merging (two tickers, one company) ----------------------------------------------
+tradingagents/dataflows/portfolio_valuation.py::TICKER_BRANCH::GOOG::stock_look_through_exposure   # combine Alphabet's share classes for issuer-level exposure
+tradingagents/dataflows/portfolio_valuation.py::TICKER_BRANCH::GOOGL::stock_look_through_exposure   # combine Alphabet's share classes for issuer-level exposure
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::GOOG::validate_top_holdings_market_cap_ratio   # GOOG and GOOGL are two share classes of one company; its market cap is split between them
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::GOOGL::validate_top_holdings_market_cap_ratio   # GOOG and GOOGL are two share classes of one company; its market cap is split between them
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::BRK.A::validate_top_holdings_market_cap_ratio   # BRK.A and BRK.B are two share classes of one company; its market cap is split between them
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::BRK.B::validate_top_holdings_market_cap_ratio   # BRK.A and BRK.B are two share classes of one company; its market cap is split between them
+
+# --- Parsing sentinels (issuer files write these where a ticker is absent) -----------------------
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::NAN::_fetch_ssga_spy_official_holdings   # parser sentinel: the State Street file emits NAN for a row without a ticker
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::NONE::_fetch_ssga_spy_official_holdings   # parser sentinel: the State Street file emits NONE for a row without a ticker
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::NAN::_fetch_invesco_qqq_official_holdings   # parser sentinel: the Invesco file emits NAN for a row without a ticker
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::NONE::_fetch_invesco_qqq_official_holdings   # parser sentinel: the Invesco file emits NONE for a row without a ticker
+
+# --- Vendor coverage limitation (structural routing) ---------------------------------------------
+tradingagents/dataflows/news_coverage.py::TICKER_BRANCH::CXMT::_fetch_articles   # Alpha Vantage has no news for these entities, so that vendor is skipped and yfinance is used
+
+# --- Static sector classification (labels only, no market values) --------------------------------
+tradingagents/dataflows/portfolio_valuation.py::BUILTIN_DATA::_BUILTIN_CLASSIFICATIONS::<module>   # static ticker -> industry label map used to group concentration; holds no price or financial figure
+
+# --- Static list of indicator names (no values) --------------------------------------------------
+tradingagents/dataflows/vendors/yahoo/snapshot.py::BUILTIN_DATA::DEFAULT_SNAPSHOT_INDICATORS::<module>   # fixed list of indicator names that gives the verified snapshot the same shape every run; the values are computed from fetched prices
+
+# --- SEC filing-span constants -------------------------------------------------------------------
+tradingagents/dataflows/vendors/sec_edgar.py::NUMERIC_TABLE::_YEAR_TO_DATE::<module>   # day-count windows used to recognise a 6-month or 9-month year-to-date span in a 10-Q; filing-format constants
+
+# --- LLM client version gates and token defaults -------------------------------------------------
+tradingagents/llm_clients/anthropic_client.py::NUMERIC_TABLE::_EFFORT_MIN_VERSION::<module>   # first model version of each family that accepts the effort parameter (API capability gate)
+tradingagents/llm_clients/chatgpt_auth.py::NUMERIC_FALLBACK::3600::_token_record   # default OAuth token lifetime in seconds when the token response omits expires_in
+
+# --- Unit and period parsing constants (T2 cross-check) ------------------------------------------
+tradingagents/dataflows/money_units.py::NUMERIC_TABLE::_UNIT_FACTORS::<module>   # multiplier of each written-out unit (万, 亿, million, bn ...) used to convert a quoted amount to a plain number; unit definitions, not market data
+tradingagents/agents/cross_check.py::NUMERIC_TABLE::_PERIOD_PATTERNS::<module>   # regex patterns that recognise fiscal-period wording (Q1 FY, 财年第一季度, TTM ...) in text; parsing rules, no values
+tradingagents/dataflows/key_levels.py::NUMERIC_TABLE::GANN_DAY_COUNTS::<module>   # Gann calendar-day counts measured forward from a pivot; method constants, not market data
+tradingagents/dataflows/key_levels.py::NUMERIC_TABLE::GANN_SEASONAL::<module>   # (month, day) of the equinoxes, solstices and cross-quarter days Gann treats as turn dates; calendar constants, not market data
+
+# --- Live swing ledger config defaults and exchange-calendar span --------------------------------
+tradingagents/live_ledger.py::MAGIC_FLOAT::0.375::LiveLedgerConfig   # default max position-weight cap (37.5%) for the live swing strategy config, not market data
+tradingagents/live_ledger.py::DATE_LITERAL::1985-01-01::_nyse_calendar   # exchange_calendars XNYS lookup start boundary, not a real-world market event date
+tradingagents/live_ledger.py::DATE_LITERAL::2030-12-31::_nyse_calendar   # exchange_calendars XNYS lookup end boundary, not a real-world market event date

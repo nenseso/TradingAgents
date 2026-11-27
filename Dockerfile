@@ -7,7 +7,9 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /build
-COPY . .
+COPY pyproject.toml README.md LICENSE ./
+COPY tradingagents ./tradingagents
+COPY cli ./cli
 RUN pip install --no-cache-dir .
 
 FROM python:3.13-slim

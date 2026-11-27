@@ -25,14 +25,35 @@ class AlphaVantageNotConfiguredError(VendorNotConfiguredError):
     pass
 
 
-def get_api_key() -> str:
-    """Retrieve the API key for Alpha Vantage from environment variables."""
-    api_key = os.getenv("ALPHA_VANTAGE_API_KEY")
-    if not api_key:
+_key_index = 0
+
+
+def get_api_keys() -> list[str]:
+    """Retrieve all configured API keys for Alpha Vantage from environment variables.
+
+    Supports multiple keys separated by commas, semicolons, or newlines
+    (e.g., ALPHA_VANTAGE_API_KEY=key1,key2,key3).
+    """
+    raw = os.getenv("ALPHA_VANTAGE_API_KEY", "")
+    if not raw or not raw.strip():
         raise AlphaVantageNotConfiguredError(
             "ALPHA_VANTAGE_API_KEY environment variable is not set."
         )
-    return api_key
+    keys = [
+        k.strip()
+        for k in raw.replace("\n", ",").replace(";", ",").split(",")
+        if k.strip()
+    ]
+    if not keys:
+        raise AlphaVantageNotConfiguredError(
+            "ALPHA_VANTAGE_API_KEY environment variable contains no valid keys."
+        )
+    return keys
+
+
+def get_api_key() -> str:
+    """Retrieve the primary API key for Alpha Vantage."""
+    return get_api_keys()[0]
 
 
 def format_datetime_for_api(date_input, end_of_day: bool = False) -> str:
@@ -68,70 +89,81 @@ class AlphaVantageRateLimitError(VendorUnavailableError):
 
 
 def _make_api_request(function_name: str, params: dict) -> dict | str:
-    """Helper function to make API requests and handle responses.
+    """Helper function to make API requests with round-robin multi-key support.
 
     Raises:
-        AlphaVantageRateLimitError: When API rate limit is exceeded
+        AlphaVantageRateLimitError: When all API keys exceed their rate limit
+        AlphaVantageNotConfiguredError: When API keys are invalid or missing
     """
-    # Create a copy of params to avoid modifying the original
-    api_key = get_api_key()
-    api_params = params.copy()
-    api_params.update({
-        "function": function_name,
-        "apikey": api_key,
-        "source": "trading_agents",
-    })
+    keys = get_api_keys()
+    global _key_index
 
     # Handle entitlement parameter if present in params or global variable
     current_entitlement = globals().get('_current_entitlement')
-    entitlement = api_params.get("entitlement") or current_entitlement
 
-    if entitlement:
-        api_params["entitlement"] = entitlement
-    elif "entitlement" in api_params:
-        # Remove entitlement if it's None or empty
-        api_params.pop("entitlement", None)
+    last_rate_limit: AlphaVantageRateLimitError | None = None
+    last_not_configured: AlphaVantageNotConfiguredError | None = None
 
-    response = get_scrubbed(
-        API_BASE_URL, params=api_params, timeout=REQUEST_TIMEOUT, secret=api_key
-    )
+    for attempt in range(len(keys)):
+        current_key = keys[(_key_index + attempt) % len(keys)]
+        api_params = params.copy()
+        api_params.update({
+            "function": function_name,
+            "apikey": current_key,
+            "source": "trading_agents",
+        })
 
-    response_text = response.text
+        entitlement = api_params.get("entitlement") or current_entitlement
+        if entitlement:
+            api_params["entitlement"] = entitlement
+        elif "entitlement" in api_params:
+            api_params.pop("entitlement", None)
 
-    # Error responses are JSON; data responses are usually CSV (or data-keyed
-    # JSON). A non-JSON body is normal data.
-    try:
-        response_json = json.loads(response_text)
-    except json.JSONDecodeError:
+        response = get_scrubbed(
+            API_BASE_URL, params=api_params, timeout=REQUEST_TIMEOUT, secret=current_key
+        )
+        response_text = response.text
+
+        # Error responses are JSON; data responses are usually CSV (or data-keyed JSON).
+        try:
+            response_json = json.loads(response_text)
+        except json.JSONDecodeError:
+            _key_index = (_key_index + attempt + 1) % len(keys)
+            return response_text
+
+        # Alpha Vantage can echo the key in its notices; error text reaches logs.
+        def scrubbed(text: str, key: str = current_key) -> str:
+            return text.replace(key, "***") if key else text
+
+        # Alpha Vantage reports problems via "Information" / "Note".
+        notice = response_json.get("Information") or response_json.get("Note")
+        if notice:
+            notice = scrubbed(notice)
+            low = notice.lower()
+            if "premium" in low:
+                raise AlphaVantageRateLimitError(f"Alpha Vantage rate limit exceeded: {notice}")
+            if any(m in low for m in ("rate limit", "requests per day", "call frequency")):
+                last_rate_limit = AlphaVantageRateLimitError(f"Alpha Vantage rate limit exceeded: {notice}")
+                continue
+            if "api key" in low or "apikey" in low:
+                last_not_configured = AlphaVantageNotConfiguredError(f"Alpha Vantage API key invalid or missing: {notice}")
+                continue
+
+        # A call it rejects comes back as {"Error Message": ...}, for an unknown
+        # symbol and for a malformed call alike, so it says nothing about the
+        # instrument (#1442).
+        rejection = response_json.get("Error Message")
+        if rejection:
+            raise VendorUnavailableError(f"Alpha Vantage rejected the request: {scrubbed(rejection)}")
+
+        # Valid non-error JSON response
+        _key_index = (_key_index + attempt + 1) % len(keys)
         return response_text
 
-    # Alpha Vantage reports problems via "Information" / "Note". Classify so a
-    # genuine rate limit and an invalid/missing key aren't conflated (#991):
-    # rate-limit phrasing is checked first because those notices also mention
-    # "API key" ("your API key ... 25 requests per day").
-    def scrubbed(text: str) -> str:
-        # Alpha Vantage can echo the key in its notices; error text reaches logs.
-        return text.replace(api_key, "***") if api_key else text
-
-    notice = response_json.get("Information") or response_json.get("Note")
-    if notice:
-        notice = scrubbed(notice)
-        low = notice.lower()
-        if any(m in low for m in ("rate limit", "requests per day", "call frequency", "premium")):
-            raise AlphaVantageRateLimitError(f"Alpha Vantage rate limit exceeded: {notice}")
-        if "api key" in low or "apikey" in low:
-            # Reuse the existing "not configured" error so a bad key surfaces as
-            # a real, actionable failure rather than a mislabeled rate limit (#991).
-            raise AlphaVantageNotConfiguredError(f"Alpha Vantage API key invalid or missing: {notice}")
-
-    # A call it rejects comes back as {"Error Message": ...}, for an unknown
-    # symbol and for a malformed call alike, so it says nothing about the
-    # instrument (#1442).
-    rejection = response_json.get("Error Message")
-    if rejection:
-        raise VendorUnavailableError(f"Alpha Vantage rejected the request: {scrubbed(rejection)}")
-
-    return response_text
+    if last_rate_limit:
+        raise last_rate_limit
+    if last_not_configured:
+        raise last_not_configured
 
 
 def _filter_csv_by_date_range(csv_data: str, start_date: str, end_date: str) -> str:

@@ -224,6 +224,14 @@ def _group(name: str, values_html: str) -> str:
 def _run_details(final_state: dict, settings: dict | None) -> list[tuple[str, str]]:
     """The run details as (label, value HTML); every value from the run is escaped."""
     details = [("Generated", escape(datetime.now().strftime("%Y-%m-%d %H:%M")))]
+    order = final_state.get("final_order") or {}
+    if order:
+        details.append(("Action", _fields([
+            order.get("action", "?"),
+            f"quantity={order.get('order_quantity', '?')}",
+            f"rounding={'yes' if order.get('rounding_affected') else 'no'}",
+        ])))
+        details.append(("Execution", escape(order.get("explanation", ""))))
     if settings:
         s = settings.get
         for tier in ("deep", "quick"):
@@ -240,6 +248,14 @@ def _run_details(final_state: dict, settings: dict | None) -> list[tuple[str, st
                 _group(_CATEGORY.get(k, k), _chain(v)) for k, v in vendors.items()
             )))
         details.append(("Version", escape(f"TradingAgents {s('version', '?')}")))
+        details.append(("Config hash", escape(s("config_hash", "?"))))
+    if final_state.get("final_parse_error"):
+        details.append(("Decision status", "PARSE_ERROR — no executable order"))
+    if final_state.get("benchmark_estimate"):
+        from tradingagents.benchmark import render_benchmark
+        details.append(("Benchmark", escape(render_benchmark(final_state["benchmark_estimate"]))))
+    if final_state.get("portfolio_valuation_context"):
+        details.append(("Portfolio valuation", escape(final_state["portfolio_valuation_context"])))
     if final_state.get("memory_note"):
         details.append(("Memory log", escape(final_state["memory_note"])))
     return details
@@ -247,6 +263,8 @@ def _run_details(final_state: dict, settings: dict | None) -> list[tuple[str, st
 
 def render_report(ticker: str, final_state: dict, settings: dict | None, parts) -> str:
     """The report page: title and rating, what produced the run, contents, sections."""
+    from tradingagents.reporting import render_quantitative_diagnostics, render_tool_audit_appendix
+
     md = _markdown()
     rating = run_rating(final_state) if final_state.get("final_trade_decision") else ""
     tone = _TONE.get(rating, "review")
@@ -255,13 +273,18 @@ def render_report(ticker: str, final_state: dict, settings: dict | None, parts) 
     title = f'<span class="ticker">{escape(ticker)}</span>'
     if rating:
         title += f' <span class="rating {tone}">{escape(rating)}</span>'
+    order = final_state.get('final_order') or {}
+    if order:
+        title += f' <span class="rating level">动作 {escape(order.get("action", "?"))}</span>'
     details = "".join(
         f'<div class="{"note" if label == "Memory log" else "detail"}">'
         f"<dt>{escape(label)}</dt><dd>{value}</dd></div>"
         for label, value in _run_details(final_state, settings)
     )
 
-    contents, body = [], []
+    contents = []
+    diagnostics = render_quantitative_diagnostics(final_state.get("quantitative_diagnostics"))
+    body = [f'<section id="quantitative-diagnostics">{md.render(diagnostics)}</section>']
     for n, (heading, _folder, written) in enumerate(parts, 1):
         agents = "".join(
             f'<li><a href="#s{n}-{m}"><span class="bar"></span> <span class="label">{escape(agent)}</span></a></li>'
@@ -275,9 +298,15 @@ def render_report(ticker: str, final_state: dict, settings: dict | None, parts) 
             body.append(f'<h3 id="s{n}-{m}">{escape(agent)}</h3>\n{_render_agent_text(md, text)}')
         body.append("</section>")
 
-    page_title = " ".join(x for x in (ticker, date, rating) if x)
+    appendix = render_tool_audit_appendix(
+        final_state.get("tool_audit_records"), enabled=bool((settings or {}).get("report_tool_audit_enabled")),
+    )
+    if appendix:
+        body.append(f'<section id="tool-audit-appendix">{md.render(appendix)}</section>')
+
+    page_title = " ".join(x for x in (ticker, date, order.get("action") or rating) if x)
     return f"""<!doctype html>
-<html lang="en">
+<html lang="{escape((settings or {}).get("output_language") or "zh-CN")}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

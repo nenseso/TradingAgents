@@ -1,0 +1,10 @@
+[
+  {
+    "ticker": "ACME",
+    "date": "2099-01-15",
+    "timing": "AMC",
+    "source_url": "https://example.com/acme/investor-relations/earnings-date",
+    "verified_on": "2099-01-02",
+    "is_released": false
+  }
+]

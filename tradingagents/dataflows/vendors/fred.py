@@ -8,18 +8,68 @@ A free API key (https://fred.stlouisfed.org/docs/api/api_key.html) is read from
 ``FRED_API_KEY``; if it is unset the vendor raises ``FredNotConfiguredError`` so
 the routing layer treats it as "unavailable" rather than a hard crash.
 """
+import json
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import pytz
 
+from tradingagents.dataflows.config import get_config
 from tradingagents.dataflows.errors import VendorNotConfiguredError
 from tradingagents.dataflows.net import get_scrubbed
 
 logger = logging.getLogger(__name__)
 
 FRED_API_BASE = "https://api.stlouisfed.org/fred"
+
+
+def _get_fred_cache_dir() -> Path:
+    cfg = get_config()
+    for base in (cfg.get("data_cache_dir"), ".cache", "cache"):
+        if not base:
+            continue
+        try:
+            cache_dir = Path(base) / "fred"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            test_f = cache_dir / ".perm"
+            test_f.touch(exist_ok=True)
+            test_f.unlink(missing_ok=True)
+            return cache_dir
+        except Exception:
+            continue
+    fallback = Path.cwd() / ".cache" / "fred"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def _save_fred_cache(series_id: str, meta: list[dict], observations: list[dict]) -> None:
+    try:
+        cache_file = _get_fred_cache_dir() / f"{series_id}.json"
+        data = {
+            "series_id": series_id,
+            "cached_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "meta": meta,
+            "observations": observations,
+        }
+        from tradingagents.dataflows.files import replace_file
+        replace_file(cache_file, lambda tmp: Path(tmp).write_text(json.dumps(data, indent=2), encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("Could not cache FRED series %s: %s", series_id, exc)
+
+
+def _load_fred_cache(series_id: str) -> tuple[list[dict], list[dict], str] | None:
+    """Return only a cache written by ``_save_fred_cache``; there is no built-in data."""
+    cache_file = _get_fred_cache_dir() / f"{series_id}.json"
+    if cache_file.is_file():
+        try:
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and "observations" in data:
+                return data.get("meta", []), data.get("observations", []), data.get("cached_at", "unknown")
+        except Exception as exc:
+            logger.warning("Failed to read FRED cache for %s: %s", series_id, exc)
+    return None
 
 # FRED's realtime clock runs on US Central (St. Louis Fed). It rejects a
 # realtime date in its own future with a 400, so the vintage pin is clamped to
@@ -211,35 +261,75 @@ def get_macro_data(
     except ValueError as e:
         return f"FRED: {e}"
 
-    meta = _request("series", {"series_id": series_id, **realtime}).get("seriess") or []
-    if not meta:
-        return (
-            f"FRED series '{series_id}' not found. Pass a known alias "
-            f"(e.g. 'cpi', 'unemployment') or a valid FRED series ID."
-        )
-    info = meta[0]
+    inflation_yoy = (series_id in {"CPIAUCSL", "CPILFESL", "PCEPI", "PCEPILFE"}
+                     and get_config().get("inflation_yoy_enabled", True))
+    # Request prior-year same-month observations at the same historical vintage.
+    fetch_start = (end_dt - timedelta(days=look_back_days + 400)).strftime("%Y-%m-%d") if inflation_yoy else start_date
+
+    is_from_cache = False
+    cached_at_str = ""
+    try:
+        meta = _request("series", {"series_id": series_id, **realtime}).get("seriess") or []
+        if not meta:
+            return (
+                f"FRED series '{series_id}' not found. Pass a known alias "
+                f"(e.g. 'cpi', 'unemployment') or a valid FRED series ID."
+            )
+        observations = _request(
+            "series/observations",
+            {
+                "series_id": series_id,
+                "observation_start": fetch_start,
+                "observation_end": as_of_date,
+                "sort_order": "asc",
+                **realtime,
+            },
+        ).get("observations", [])
+
+        # Cache successful fetch to disk
+        _save_fred_cache(series_id, meta, observations)
+    except Exception as exc:
+        logger.warning("Live FRED fetch failed for %s (%s): %s. Falling back to cache.", series_id, as_of_date, exc)
+        cached_data = _load_fred_cache(series_id)
+        if not cached_data:
+            return (f"FRED {series_id} unavailable: live request failed "
+                    f"({type(exc).__name__}) and no local cache exists.")
+        meta, observations, cached_at_str = cached_data
+        is_from_cache = True
+
+    info = meta[0] if meta else {}
     title = info.get("title", series_id)
     units = info.get("units_short") or info.get("units", "")
     frequency = info.get("frequency", "")
     seasonal = info.get("seasonal_adjustment_short", "")
 
-    observations = _request(
-        "series/observations",
-        {
-            "series_id": series_id,
-            "observation_start": start_date,
-            "observation_end": as_of_date,
-            "sort_order": "asc",
-            **realtime,
-        },
-    ).get("observations", [])
-
     # FRED encodes a missing observation as ".".
     points = [
         (o["date"], o["value"])
         for o in observations
-        if o.get("value") not in (".", None, "")
+        if o.get("value") not in (".", None, "") and str(o.get("date")) <= as_of_date
     ]
+
+    latest_inflation_note = ""
+    if inflation_yoy:
+        by_month = {d[:7]: float(v) for d, v in points if d <= as_of_date}
+        yoy = []
+        for d, v in points:
+            previous = f"{int(d[:4]) - 1}{d[4:7]}"
+            base_value = by_month.get(previous)
+            if d >= start_date and base_value and d <= as_of_date:
+                yoy.append((d, f"{(float(v) / base_value - 1) * 100:.2f}"))
+        if points and (not yoy or points[-1][0] > yoy[-1][0]):
+            observation_date, level = points[-1]
+            prior_month = (date.fromisoformat(observation_date).replace(day=1) - timedelta(days=1)).isoformat()[:7]
+            previous_level = by_month.get(prior_month)
+            mom = f"; month-over-month {float(level) / previous_level - 1:+.2%}" if previous_level else ""
+            latest_inflation_note = (
+                f"\nLatest observed index level: {level} ({observation_date}){mom}. "
+                "Year-over-year comparison unavailable for this month because the year-ago index is missing.\n"
+            )
+        points = yoy
+        units = "% YoY (same month of previous year)"
 
     header = (
         f"## FRED: {title} ({series_id})\n"
@@ -250,7 +340,14 @@ def get_macro_data(
     )
 
     if not points:
-        return header + (
+        cached_only_notice = ""
+        if is_from_cache:
+            cached_only_notice = (
+                f"\n> [!NOTE]\n"
+                f"> ⚠️ **数据获取状态**：实时 FRED API 请求失败，以下为本地缓存。\n"
+                f"> - 缓存快照：{cached_at_str}\n\n"
+            )
+        return header + cached_only_notice + latest_inflation_note + (
             f"\nNo observations for {series_id} in this window at the {pit} "
             f"vintage. The series may report less frequently than the window "
             f"(try a longer look_back_days), or have no vintage published by "
@@ -259,11 +356,26 @@ def get_macro_data(
 
     first_date, first_val = points[0]
     last_date, last_val = points[-1]
+
+    cache_notice = ""
+    if is_from_cache:
+        cache_notice = (
+            f"\n> [!NOTE]\n"
+            f"> ⚠️ **数据获取状态**：实时 FRED API 请求失败，以下为本地缓存。\n"
+            f"> - 来源：本地缓存\n"
+            f"> - 最后观测日期：{last_date}\n"
+            f"> - 最新观测值：{last_val} {units}\n"
+            f"> - 缓存快照：{cached_at_str}\n\n"
+        )
+
     try:
         delta = float(last_val) - float(first_val)
         base = float(first_val)
         pct = f" ({delta / base * 100:+.2f}%)" if base != 0 else ""
         summary = (
+            f"\n**Latest:** {last_val}% YoY ({last_date}); "
+            f"same-month comparison, vintage {pit}.\n"
+        ) if inflation_yoy else (
             f"\n**Latest:** {last_val} ({last_date}) | "
             f"**Change from {first_date} to {last_date}:** {delta:+.2f}{pct}, "
             f"from {first_val}\n"
@@ -283,4 +395,4 @@ def get_macro_data(
         + "\n"
     )
 
-    return header + summary + note + table
+    return header + cache_notice + latest_inflation_note + summary + note + table

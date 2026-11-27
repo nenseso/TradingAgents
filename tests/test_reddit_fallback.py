@@ -1,13 +1,14 @@
-"""Tests for the Reddit RSS fetcher: one combined request, its 429 backoff, and
-chunked-transfer error handling (#1024)."""
+"""Reddit OAuth, RSS and public HTML parsing, including unavailable sources."""
 
 from __future__ import annotations
 
 import http.client
+import json
 from unittest.mock import patch
 from urllib.error import HTTPError
 
 import pytest
+from requests import Response
 
 from tradingagents.dataflows.vendors import reddit
 
@@ -50,6 +51,202 @@ def _raise(exc):
     def _r():
         raise exc
     return _resp(_r)
+
+
+def _json_response(payload=None, status=200):
+    response = Response()
+    response.status_code = status
+    response._content = json.dumps(payload).encode()
+    response._content_consumed = True
+    return response
+
+
+@pytest.fixture
+def reddit_env(monkeypatch):
+    for key in ("REDDIT_ACCESS_TOKEN", "REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET", "REDDIT_USER_AGENT"):
+        monkeypatch.delenv(key, raising=False)
+    return monkeypatch
+
+
+def test_oauth_search_uses_app_token_and_retains_partial_results(reddit_env):
+    reddit_env.setenv("REDDIT_CLIENT_ID", "test-id")
+    reddit_env.setenv("REDDIT_CLIENT_SECRET", "test-secret")
+    reddit_env.setenv("REDDIT_USER_AGENT", "python:tradingagents-test:1.0 (by /u/test)")
+    official = {"data": {"children": [{"data": {
+        "title": "GOOGL Cloud discussion", "selftext": "Cloud revenue came up.",
+        "created_utc": reddit._iso_to_timestamp("2026-11-18T21:00:00Z"),
+    }}, {"data": {"title": "GOOGL later post", "created_utc": reddit._iso_to_timestamp("2026-11-21T21:00:00Z")}}]}}
+    with patch.object(reddit.requests, "post", return_value=_json_response({"access_token": "test-token"})) as token, \
+         patch.object(reddit.requests, "get", side_effect=[_json_response(official), _json_response(status=403)]) as search, \
+         patch.object(reddit, "_fetch_subreddit_rss") as rss:
+        text = reddit.fetch_reddit_posts("GOOGL", ("stocks", "investing"), start_date="2026-11-13",
+                                         end_date="2026-11-20", require_oauth=True)
+
+    assert token.call_args.args == ("https://www.reddit.com/api/v1/access_token",)
+    assert token.call_args.kwargs["data"] == {"grant_type": "client_credentials"}
+    assert token.call_args.kwargs["auth"] == ("test-id", "test-secret")
+    assert [call.args[0] for call in search.call_args_list] == [
+        "https://oauth.reddit.com/r/stocks/search", "https://oauth.reddit.com/r/investing/search",
+    ]
+    assert search.call_args.kwargs["headers"]["Authorization"] == "Bearer test-token"
+    assert search.call_args.kwargs["params"]["q"] == "GOOGL"
+    assert search.call_args.kwargs["allow_redirects"] is False
+    rss.assert_not_called()
+    assert "official Data API (OAuth)" in text and "GOOGL Cloud discussion" in text
+    assert "GOOGL later post" not in text
+    assert "r/investing: <unavailable: Reddit Data API HTTP 403>" in text
+    assert "test-token" not in text and "test-secret" not in text
+
+
+def test_oauth_can_use_existing_token_and_stops_on_rate_limit(reddit_env):
+    reddit_env.setenv("REDDIT_ACCESS_TOKEN", "test-token")
+    reddit_env.setenv("REDDIT_USER_AGENT", "python:tradingagents-test:1.0 (by /u/test)")
+    with patch.object(reddit.requests, "post") as token, \
+         patch.object(reddit.requests, "get", return_value=_json_response(status=429)) as search:
+        text = reddit.fetch_reddit_posts("GOOGL", ("stocks", "investing"))
+    token.assert_not_called()
+    search.assert_called_once()
+    assert "r/stocks: <unavailable: Reddit Data API HTTP 429>" in text
+    assert "request skipped after HTTP 429" in text and "no posts" not in text
+
+
+def test_oauth_only_check_reports_missing_credentials_without_fetching(reddit_env):
+    with patch.object(reddit.requests, "post") as token, patch.object(reddit, "_fetch_subreddit_rss") as rss:
+        text = reddit.fetch_reddit_posts("GOOGL", require_oauth=True)
+    token.assert_not_called()
+    rss.assert_not_called()
+    assert "Reddit unavailable" in text and "REDDIT_CLIENT_ID" in text
+
+
+_SAMPLE_HTML = """
+<html><body>
+<search-telemetry-tracker data-testid="search-sdui-post" data-thingid="t3_abc123">
+  <a href="/r/stocks/comments/abc123/acme_cloud/?tracking=1" data-testid="post-title-text">ACME <b>Cloud</b> &amp; growth</a>
+  <faceplate-timeago ts="2026-05-20T14:30:00Z"></faceplate-timeago>
+  <div data-testid="post-body">Demand <span>looks strong.</span><script>ignore me</script></div>
+</search-telemetry-tracker>
+<shreddit-post post-title="ACME earnings" permalink="/r/investing/comments/def456/acme_earnings/"
+               created-timestamp="2026-05-19T09:00:00+00:00">
+  <div slot="text-body">Margin discussion</div>
+</shreddit-post>
+</body></html>
+"""
+
+
+def test_public_html_fallback_reaches_formatter_and_keeps_date_filter(reddit_env):
+    with patch.object(reddit, "_fetch_subreddit_rss", return_value=None), \
+         patch.object(reddit, "urlopen", return_value=_resp(lambda: _SAMPLE_HTML.encode())) as fetch:
+        out = reddit.fetch_reddit_posts("ACME", ("stocks", "investing"),
+                                        start_date="2026-05-20", end_date="2026-05-20")
+    fetch.assert_called_once()
+    request = fetch.call_args.args[0]
+    assert request.full_url.startswith("https://www.reddit.com/r/stocks+investing/search/?")
+    assert "q=ACME" in request.full_url and "t=week" in request.full_url
+    assert "public HTML search" in out and "coverage may be incomplete" in out
+    assert "ACME Cloud & growth" in out and "Demand looks strong." in out
+    assert "https://www.reddit.com/r/stocks/comments/abc123/acme_cloud/" in out
+    assert "ACME earnings" not in out and "ignore me" not in out
+    assert "tracking=1" not in out
+    assert "r/investing: <no posts" not in out
+
+
+def test_public_html_parses_classic_cards_and_deduplicates():
+    card = """<div class="search-result search-result-link">
+        <a class="search-title" href="https://old.reddit.com/r/stocks/comments/abc123/acme/">ACME earnings</a>
+        <time datetime="2026-05-20T14:30:00Z"></time>
+        <div class="search-result-body"><p>Cloud demand</p></div>
+    </div>"""
+    with patch.object(reddit, "urlopen", return_value=_resp(lambda: (card * 2).encode())):
+        posts = reddit._fetch_subreddit_web("ACME", "stocks", 100, 5)
+    assert len(posts) == 1
+    assert posts[0]["subreddit"] == "stocks" and posts[0]["selftext"] == "Cloud demand"
+
+
+@pytest.mark.parametrize("visible_title", ["ACME & Cloud", ""])
+def test_nested_search_cards_keep_one_title(visible_title):
+    # Live search cards repeat the title in an accessibility overlay.
+    card = f"""<search-telemetry-tracker data-testid="search-sdui-post">
+        <search-telemetry-tracker><h2>
+          <a data-testid="post-title" href="/r/stocks/comments/abc123/acme/">
+            <faceplate-screen-reader-content>ACME &amp; Cloud</faceplate-screen-reader-content>
+          </a>
+        </h2></search-telemetry-tracker>
+        <faceplate-timeago ts="2026-05-20T14:30:00.123000+0000">
+          <time datetime="2026-05-20T14:30:00.123Z">1 day ago</time>
+        </faceplate-timeago>
+        <a data-testid="post-title-text" href="/r/stocks/comments/abc123/acme/">{visible_title}</a>
+    </search-telemetry-tracker>"""
+    with patch.object(reddit, "urlopen", return_value=_resp(lambda: card.encode())):
+        posts = reddit._fetch_subreddit_web("ACME", "stocks", 100, 5)
+    assert len(posts) == 1
+    assert posts[0]["title"] == "ACME & Cloud"
+    assert posts[0]["created_utc"] == reddit._iso_to_timestamp("2026-05-20T14:30:00.123Z")
+
+
+def test_post_page_recognizes_article_body_without_slot():
+    card = """<shreddit-post post-title="ACME earnings"
+        permalink="/r/stocks/comments/abc123/acme/" created-timestamp="2026-05-20T14:30:00Z">
+        <div><div property="schema:articleBody"><p>Cloud &amp; margins</p></div></div>
+    </shreddit-post>"""
+    parser = reddit._SearchPage()
+    parser.feed(card)
+    parser.close()
+    assert parser.posts[0]["title"] == "ACME earnings"
+    assert parser.posts[0]["selftext"] == "Cloud & margins"
+
+
+@pytest.mark.parametrize("page", [
+    '<html><body>You have been blocked by network security</body></html>',
+    '<html><body><main id="app"></main><script>loadResults()</script></body></html>',
+    _SAMPLE_HTML.replace('ts="2026-05-20T14:30:00Z"', ''),
+    _SAMPLE_HTML.replace('/r/stocks/comments/abc123/acme_cloud/?tracking=1', 'https://example.com/comments/abc123/'),
+    _SAMPLE_HTML.replace('</search-telemetry-tracker>', ''),
+])
+def test_unknown_or_incomplete_html_is_unavailable(page, reddit_env):
+    with patch.object(reddit, "_fetch_subreddit_rss", return_value=None), \
+         patch.object(reddit, "urlopen", return_value=_resp(lambda: page.encode())):
+        out = reddit.fetch_reddit_posts("ACME", ("stocks",))
+    assert "Reddit unavailable" in out and "public HTML search ValueError" in out
+    assert "no posts" not in out and "ACME Cloud" not in out
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_public_html_access_errors_are_unavailable_and_not_retried(status, reddit_env):
+    error = HTTPError("url", status, "Blocked", {}, None)
+    with patch.object(reddit, "_fetch_subreddit_rss", return_value=None), \
+         patch.object(reddit, "urlopen", side_effect=error) as fetch:
+        out = reddit.fetch_reddit_posts("ACME", ("stocks",))
+    fetch.assert_called_once()
+    assert f"public HTML search HTTP {status}" in out and "no posts" not in out
+
+
+def test_explicit_empty_html_search_is_reported_as_empty(reddit_env):
+    page = b'<main><div data-testid="no-search-results">No results found</div></main>'
+    with patch.object(reddit, "_fetch_subreddit_rss", return_value=None), \
+         patch.object(reddit, "urlopen", return_value=_resp(lambda: page)):
+        out = reddit.fetch_reddit_posts("ACME", ("stocks",))
+    assert "no Reddit posts found" in out and "unavailable" not in out
+
+
+def test_public_html_preserves_screening_and_does_not_invent_counts(reddit_env):
+    def screen(texts):
+        assert len(texts) == 2
+        return [False, True], "Screened sample"
+
+    with patch.object(reddit, "_fetch_subreddit_rss", return_value=None), \
+         patch.object(reddit, "urlopen", return_value=_resp(lambda: _SAMPLE_HTML.encode())):
+        out = reddit.fetch_reddit_posts("ACME", ("stocks", "investing"), screen=screen)
+    assert out.startswith("Screened sample")
+    assert "ACME earnings" in out and "ACME Cloud" not in out
+    assert "r/stocks: <no posts about ACME after screening>" in out
+    assert "score" not in out and "↑" not in out
+
+
+def test_html_fallback_is_not_fetched_after_a_successful_rss_request(reddit_env):
+    with patch.object(reddit, "_fetch_subreddit_rss", return_value=[]), \
+         patch.object(reddit, "_fetch_subreddit_web") as web:
+        reddit.fetch_reddit_posts("ACME", ("stocks",))
+    web.assert_not_called()
 
 
 @pytest.mark.unit

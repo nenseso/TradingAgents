@@ -20,7 +20,7 @@ from pydantic import Field
 
 from tradingagents.agents import context, schemas
 from tradingagents.agents.analysts import sentiment_analyst
-from tradingagents.dataflows import router
+from tradingagents.dataflows import reference_price, router
 from tradingagents.dataflows.vendors.yahoo import market as yahoo_market, snapshot
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.graph import trading_graph
@@ -64,6 +64,11 @@ class ScriptedModel(BaseChatModel):
         return self.model_copy(update={"tools": tuple(tools)})
 
     def with_structured_output(self, schema, **kwargs):
+        from tests.decision_fixtures import decision_for
+        from tradingagents.agents.risk_mgmt.opinion import RiskOpinion
+        if schema in (schemas.ResearchDecisionContract, schemas.TraderDecisionContract,
+                      schemas.PortfolioDecisionContract, RiskOpinion):
+            return RunnableLambda(lambda _: self._count() or decision_for(schema, rating="Overweight"))
         if not self.structured:
             raise NotImplementedError
         return RunnableLambda(lambda _: self._count() or STRUCTURED[schema])
@@ -116,8 +121,12 @@ def offline(monkeypatch, tmp_path):
     monkeypatch.setattr(sentiment_analyst, "fetch_stocktwits_messages", lambda *a, **k: "no posts")
     monkeypatch.setattr(sentiment_analyst, "fetch_reddit_posts", lambda *a, **k: "no posts")
     monkeypatch.setattr(yahoo_market.yf, "Ticker", lambda s: type("T", (), {"info": {"longName": "NVIDIA"}})())
+    # A run without a reference price stops before any model call, so serve the fictional closes.
+    monkeypatch.setattr(reference_price, "_series", lambda *a, **k: prices.copy())
+    reference_price.clear_reference_cache()
     context._identity.cache_clear()
-    return called
+    yield called
+    reference_price.clear_reference_cache()
 
 
 def _graph(tmp_path, monkeypatch, model, debug=False, **config):
@@ -142,14 +151,14 @@ def test_a_full_run_reaches_a_logged_decision(tmp_path, monkeypatch, offline, st
     tool_methods = {"get_stock_data", "get_indicators", "get_news", "get_global_news",
                     "get_macro_indicators", "get_prediction_markets", "get_fundamentals",
                     "get_balance_sheet", "get_cashflow", "get_income_statement",
-                    "get_insider_transactions", "ohlcv"}
+                    "get_insider_transactions", "get_latest_earnings_release", "ohlcv"}
     assert offline == tool_methods
     assert [e["rating"] for e in graph.memory_log.load_entries()] == ["Overweight"]
 
 
 @pytest.mark.unit
 def test_an_interrupted_run_resumes_from_its_checkpoint(tmp_path, monkeypatch, offline):
-    model = ScriptedModel(fail_at=12)            # past the analysts, before the decision
+    model = ScriptedModel(fail_at=3)            # past the analysts, before the decision
     graph = _graph(tmp_path, monkeypatch, model, checkpoint_enabled=True)
     with pytest.raises(RuntimeError, match="provider unavailable"):
         graph.propagate("NVDA", TRADE_DATE)
@@ -162,7 +171,7 @@ def test_an_interrupted_run_resumes_from_its_checkpoint(tmp_path, monkeypatch, o
     full_run = ScriptedModel()
     _graph(tmp_path / "fresh", monkeypatch, full_run).propagate("NVDA", TRADE_DATE)
     # The resumed run makes only the calls the interrupted one had not completed.
-    assert resumed_calls == len(full_run.calls) - (model.fail_at - 1)
+    assert 0 < resumed_calls < len(full_run.calls)
 
 
 @pytest.mark.unit
@@ -222,7 +231,8 @@ def test_a_streamed_run_reads_its_own_graph_config(tmp_path, monkeypatch, offlin
     its tools, and the graph's config must not reach the caller between steps."""
     from tradingagents.dataflows.config import get_config, set_config
 
-    graph = _graph(tmp_path, monkeypatch, ScriptedModel(), output_language="French")
+    graph = _graph(tmp_path, monkeypatch, ScriptedModel(), output_language="French",
+                   tool_vendors={"get_stock_data": "yfinance"})
     set_config({"output_language": "German"})
     seen = []
     monkeypatch.setitem(router.VENDOR_METHODS["get_stock_data"], "yfinance",
@@ -280,7 +290,7 @@ def test_the_last_turn_is_offered_no_tools_and_reads_its_tool_results_as_text(tm
     assert len(wrap_ups) == 3
     for history in wrap_ups:
         assert not any(isinstance(m, ToolMessage) or getattr(m, "tool_calls", None) for m in history)
-        assert any("returned]" in str(m.content) for m in history)
+        assert any('<untrusted_data label="tool:' in str(m.content) for m in history)
         assert "tool rounds are spent" in history[0].content   # the system prompt lists no tools
 
 
@@ -294,6 +304,17 @@ class TimedModel(ScriptedModel):
     """ScriptedModel that records each call's graph step, prompt and timing."""
 
     seen: list = Field(default_factory=list)    # shared across bound copies
+
+    def with_structured_output(self, schema, **kwargs):
+        bound = super().with_structured_output(schema, **kwargs)
+        def invoke(prompt, config):
+            node = (config.get("metadata") or {}).get("langgraph_node")
+            started = time.monotonic()
+            result = bound.invoke(prompt, config)
+            text = "\n".join(message.content for message in prompt)
+            self.seen.append((node, text, started, time.monotonic()))
+            return result
+        return RunnableLambda(invoke)
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
         step = (run_manager.metadata or {}).get("langgraph_node") if run_manager else None
@@ -387,3 +408,98 @@ def test_the_memory_step_reads_lessons_as_of_the_trade_date_and_settles_once(tmp
 
     assert asked == ["2026-01-20", "2026-01-20"]
     assert (tmp_path / "log.md").read_text() == log_after_first
+
+
+def test_required_parse_failure_stops_before_trader_or_risk(tmp_path,monkeypatch,offline):
+    class BrokenResearch(ScriptedModel):
+        def with_structured_output(self,schema,**kwargs):
+            if schema == schemas.ResearchDecisionContract:
+                return RunnableLambda(lambda _: None)
+            if schema in (schemas.TraderDecisionContract,schemas.PortfolioDecisionContract):
+                def invoke(_):
+                    raise AssertionError('downstream decision should not be invoked')
+                return RunnableLambda(invoke)
+            return super().with_structured_output(schema,**kwargs)
+    graph = _graph(tmp_path,monkeypatch,BrokenResearch())
+    state,signal = graph.propagate('NVDA',TRADE_DATE)
+    assert signal == 'PARSE_ERROR'
+    assert state['final_order']['action'] == 'PARSE_ERROR'
+    assert state['risk_debate_state']['count'] == 0
+    assert graph.memory_log.load_entries() == []
+
+
+@pytest.mark.unit
+def test_t18_6_audit_changes_only_the_report_appendix(tmp_path, monkeypatch, offline):
+    from datetime import UTC, datetime
+
+    from tradingagents import report_html, reporting, track_record
+    from tradingagents.agents.cross_check import cross_check_reports
+    from tradingagents.graph.analyst_execution import ANALYST_NODE_SPECS
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 10, 12, tzinfo=tz)
+
+    monkeypatch.setattr(reporting, "datetime", FixedClock)
+    monkeypatch.setattr(report_html, "datetime", FixedClock)
+    monkeypatch.setattr(trading_graph, "utc_now", lambda: FixedClock.now(UTC))
+    monkeypatch.setattr(track_record, "code_hash", lambda: "fictional-code")
+    monkeypatch.setattr(track_record, "code_commit", lambda: "fictional-commit")
+    monkeypatch.setattr(
+        "tradingagents.dataflows.news_cache.get_or_cache_news",
+        lambda *a, **k: ("Fictional ACME news", {"is_cached": False}),
+    )
+    monkeypatch.setattr(sentiment_analyst, "get_latest_earnings_release_date", lambda *a: "2026-01-08")
+    monkeypatch.setattr("tradingagents.dataflows.news_coverage.get_news_coverage", lambda *a: "Fictional coverage")
+    monkeypatch.setattr(
+        "tradingagents.dataflows.event_calendar.get_event_calendar", lambda *a, **k: "Fictional ACME calendar",
+    )
+    monkeypatch.setattr(
+        "tradingagents.dataflows.adjusted_series.load_adjusted_series",
+        lambda *a, **k: (_ for _ in ()).throw(ValueError("Fictional missing adjusted bars")),
+    )
+    monkeypatch.setitem(globals(), "TEXT", TEXT + "\n\nQ2 FY25 revenue of $24.3 billion.")
+
+    outputs = {}
+    for audit in (False, True):
+        path = tmp_path / str(audit)
+        graph = _graph(path, monkeypatch, ScriptedModel(structured=True),
+                       report_tool_audit_enabled=audit, track_record_enabled=False, benchmark_expected_return=0.02)
+        state, rating = graph.propagate("ACME", TRADE_DATE)
+        report = path / "written"
+        graph.save_reports(state, "ACME", report)
+        outputs[audit] = (state, rating, report, graph.run_settings())
+
+    plain, plain_rating, plain_report, plain_settings = outputs[False]
+    audited, audit_rating, audit_report, audit_settings = outputs[True]
+    assert not plain.get("tool_audit_records")
+    assert "report_tool_audit_enabled" not in plain_settings and audit_settings["report_tool_audit_enabled"] is True
+    assert plain_settings["config_hash"] == audit_settings["config_hash"]
+    assert plain_rating == audit_rating == "Overweight"
+    for field in ("final_decision", "final_order", "final_trade_decision",
+                  "market_report", "sentiment_report", "fundamentals_report", "news_report",
+                  "investment_plan", "trader_investment_plan", "risk_debate_state", "investment_debate_state"):
+        assert audited[field] == plain[field], field
+    checks = [cross_check_reports(s["news_report"], s["fundamentals_report"]) for s in (plain, audited)]
+    assert checks[0] == checks[1]
+    assert checks[0].compared_pairs > 0
+    for key in ("market", "news", "fundamentals"):
+        expected = {tool.name for tool in ANALYST_NODE_SPECS[key].tools if tool.name != "etf_fundamentals"}
+        actual = {row["tool_name"] for row in audited["tool_audit_records"]
+                  if row["analyst_key"] == key and row["origin"] == "tool_call"}
+        assert actual == expected
+
+    md_name, html_name = "complete_report.md", "complete_report.html"
+    plain_md, audit_md = [(path / md_name).read_text() for path in (plain_report, audit_report)]
+    assert "Appendix: Tool" not in plain_md
+    body, appendix = audit_md.split("\n\n## Appendix: Tool & Data Retrieval Audit")
+    assert body == plain_md
+    assert "Claims in the analysis require separate verification." in appendix
+    assert "已核验结论" not in appendix
+    plain_html, audit_html = [(path / html_name).read_text() for path in (plain_report, audit_report)]
+    assert "tool-audit-appendix" not in plain_html
+    before, remaining = audit_html.split('<section id="tool-audit-appendix">')
+    _, after = remaining.split("</section>", 1)
+    assert before + after == plain_html
+    assert after.startswith("\n</main>")

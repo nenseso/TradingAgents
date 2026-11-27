@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pandas as pd
 import pytest
 
@@ -25,6 +27,8 @@ def _sample_ohlcv() -> pd.DataFrame:
 @pytest.mark.unit
 class TestVerifiedSnapshot:
     def test_excludes_future_rows(self, monkeypatch):
+        from tradingagents.dataflows import reference_price as ref
+
         data = pd.concat([
             _sample_ohlcv(),
             pd.DataFrame({"Date": [pd.Timestamp("2026-06-01")], "Open": [999.0],
@@ -32,10 +36,14 @@ class TestVerifiedSnapshot:
         ], ignore_index=True)
         monkeypatch.setattr(validator, "load_ohlcv", lambda s, d, fill_gaps=True: data)
 
-        snap = validator.build_verified_market_snapshot("COF", "2026-05-13")
+        monkeypatch.setattr(ref, "_series", lambda *a, **k: data)
+        ref.clear_reference_cache()
+        snap = validator.build_verified_market_snapshot(
+            "COF", "2026-05-13", now_utc=datetime.fromisoformat("2026-05-14T20:00:00+00:00"),
+        )
         assert "Verified market data snapshot for COF" in snap
         assert "Requested analysis date: 2026-05-13" in snap
-        assert "Latest trading row used: 2026-05-13" in snap
+        assert "Latest completed trading row used: 2026-05-12" in snap
         assert "999.00" not in snap          # future row excluded
         assert "boll_lb" in snap             # indicators present
 
@@ -43,7 +51,7 @@ class TestVerifiedSnapshot:
         monkeypatch.setattr(validator, "load_ohlcv", lambda s, d, fill_gaps=True: _sample_ohlcv())
         # 2026-05-16 is a Saturday; latest row should be Fri 2026-05-15
         snap = validator.build_verified_market_snapshot("COF", "2026-05-16")
-        assert "Latest trading row used: 2026-05-15" in snap
+        assert "Latest completed trading row used: 2026-05-15" in snap
         assert "Recent verified closes" in snap
 
     def test_raises_when_no_rows_on_or_before_date(self, monkeypatch):
@@ -97,6 +105,10 @@ class TestPricesKeepTheirDigits:
         for col in ("Open", "High", "Low", "Close"):
             data[col] = data[col] * 0.0000001
         monkeypatch.setattr(validator, "load_ohlcv", lambda s, d, fill_gaps=True: data)
+        from tradingagents.dataflows import reference_price as ref
+        monkeypatch.setattr(ref, "get_reference_price", lambda *a, **k: ref.ReferencePrice(
+            "SHIB-USD", 0.0000135, "2026-05-20", "closed", "Fictional crypto close",
+        ))
         text = validator.build_verified_market_snapshot("SHIB-USD", "2026-05-20")
         assert "| Close | 0.0000135 |" in text and "| Close | 0.00 |" not in text
 

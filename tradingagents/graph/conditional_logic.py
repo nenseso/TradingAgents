@@ -4,7 +4,7 @@ from tradingagents.agents.state import AgentState
 class ConditionalLogic:
     """Handles conditional logic for determining graph flow."""
 
-    def __init__(self, max_debate_rounds=1, max_risk_discuss_rounds=1):
+    def __init__(self, max_debate_rounds=1, max_risk_discuss_rounds=2):
         """Initialize with configuration parameters."""
         self.max_debate_rounds = max_debate_rounds
         self.max_risk_discuss_rounds = max_risk_discuss_rounds
@@ -22,9 +22,15 @@ class ConditionalLogic:
 
     def should_continue_risk_analysis(self, state: AgentState) -> str:
         """Determine if risk analysis should continue."""
+
+        if state.get("decision_error"):
+            return "Portfolio Manager"
         if (
             state["risk_debate_state"]["count"] >= 3 * self.max_risk_discuss_rounds
         ):  # max_risk_discuss_rounds turns each for the three risk analysts
+            return "Portfolio Manager"
+        if (state.get("risk_debate_state", {}).get("count", 0) % 3 == 0
+                and state.get("risk_debate_state", {}).get("consensus")):
             return "Portfolio Manager"
         if state["risk_debate_state"]["latest_speaker"].startswith("Aggressive"):
             return "Conservative Analyst"

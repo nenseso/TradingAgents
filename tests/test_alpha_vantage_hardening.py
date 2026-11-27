@@ -232,3 +232,47 @@ def test_ticker_news_asks_for_only_as_many_articles_as_configured(monkeypatch):
     alpha_vantage_news.get_news("AAPL", "2026-03-10", "2026-03-14")
 
     assert seen["limit"] == "8"
+
+
+@pytest.mark.unit
+def test_stock_falls_back_to_time_series_daily_on_premium(monkeypatch):
+    """TIME_SERIES_DAILY_ADJUSTED is premium on free keys; must fall back to TIME_SERIES_DAILY."""
+    calls = []
+
+    def fake_make_req(fn, params):
+        calls.append(fn)
+        if fn == "TIME_SERIES_DAILY_ADJUSTED":
+            raise av.AlphaVantageRateLimitError("Alpha Vantage rate limit exceeded: This is a premium endpoint.")
+        return _DAILY_CSV
+
+    monkeypatch.setattr(avs, "_make_api_request", fake_make_req)
+    out = avs.get_stock("IBM", "2024-05-09", "2024-05-10")
+    assert calls == ["TIME_SERIES_DAILY_ADJUSTED", "TIME_SERIES_DAILY"]
+    assert "2024-05-10" in out
+
+
+@pytest.mark.unit
+def test_patch_unsettled_bar_from_alpha_vantage(monkeypatch):
+    """When configured with alpha_vantage, an unsettled trailing bar with NaN Close is patched."""
+    import pandas as pd
+
+    from tradingagents.dataflows.vendors.yahoo import ohlcv as y_ohlcv
+
+    monkeypatch.setattr(y_ohlcv, "get_config", lambda: {
+        "data_vendors": {"core_stock_apis": "alpha_vantage,yfinance"}
+    })
+    monkeypatch.setattr("tradingagents.dataflows.vendors.alpha_vantage.common.get_api_keys", lambda: ["FAKE_KEY"])
+    monkeypatch.setattr(
+        "tradingagents.dataflows.vendors.alpha_vantage.common._make_api_request",
+        lambda fn, p: "timestamp,open,high,low,close,volume\n2026-05-08,101.0,102.0,100.0,101.5,1000000\n",
+    )
+
+    df = pd.DataFrame({
+        "Date": pd.to_datetime(["2026-05-07", "2026-05-08"]),
+        "Open": [100.0, 101.0], "High": [101.0, 102.0], "Low": [99.0, 100.0],
+        "Close": [100.5, float("nan")], "Volume": [1000000, 1000000],
+    })
+
+    y_ohlcv._patch_unsettled_bar_from_alpha_vantage(df, "AAPL")
+    assert df["Close"].iloc[-1] == 101.5
+    assert df["Date"].iloc[-1] == pd.Timestamp("2026-05-08")

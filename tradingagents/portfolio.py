@@ -17,7 +17,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from tradingagents.dataflows.symbols import normalize_symbol
 
@@ -32,6 +32,19 @@ class Position(BaseModel):
 
 class PortfolioContext(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_holdings(cls, data):
+        if isinstance(data, dict) and "holdings" in data:
+            data = dict(data)
+            if "positions" in data:
+                raise ValueError("use holdings or positions, not both")
+            data["positions"] = [
+                {"ticker": ticker, "quantity": row["shares"], "average_price": row.get("avg_cost")}
+                for ticker, row in data.pop("holdings").items()
+            ]
+        return data
 
     cash: float | None = Field(default=None, description="Free cash available")
     currency: str | None = Field(default=None, description="Currency label for cash and prices")

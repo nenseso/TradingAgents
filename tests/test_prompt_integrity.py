@@ -65,8 +65,14 @@ def test_a_report_that_was_never_produced_says_so(module, factory):
             seen.append(prompt if isinstance(prompt, str) else str(prompt))
             return AIMessage("argument")
 
-        def with_structured_output(self, *a, **k):
-            raise NotImplementedError
+        def with_structured_output(self, schema, **kwargs):
+            from types import SimpleNamespace
+
+            from tests.decision_fixtures import decision_for
+            def invoke(prompt):
+                self.invoke(prompt)
+                return decision_for(schema)
+            return SimpleNamespace(invoke=invoke)
 
     state = {
         "company_of_interest": "NVDA", "trade_date": "2026-08-14", "asset_type": "stock",

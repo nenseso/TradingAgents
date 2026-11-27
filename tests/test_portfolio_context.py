@@ -119,6 +119,20 @@ def test_load_reads_a_valid_file(tmp_path):
 
 # --- threading through the graph --------------------------------------------
 
+@pytest.fixture
+def fictional_reference_price(monkeypatch):
+    """A run without a reference price stops, so serve fictional closes instead of the network."""
+    import pandas as pd
+
+    from tradingagents.dataflows import reference_price
+
+    frame = pd.DataFrame({"Date": pd.bdate_range(end="2026-08-14", periods=30), "Close": 150.0, "Volume": 1_000})
+    monkeypatch.setattr(reference_price, "_series", lambda *a, **k: frame.copy())
+    reference_price.clear_reference_cache()
+    yield
+    reference_price.clear_reference_cache()
+
+
 def _bare_graph(tmp_path):
     from tradingagents.graph.propagation import Propagator
     from tradingagents.graph.trading_graph import TradingAgentsGraph
@@ -137,11 +151,20 @@ def _bare_graph(tmp_path):
 
 
 @pytest.mark.unit
-def test_create_run_state_renders_the_portfolio_once(tmp_path):
+def test_create_run_state_renders_the_portfolio_once(tmp_path, fictional_reference_price):
     graph = _bare_graph(tmp_path)
     state = graph.create_run_state("AAPL", "2026-08-14", portfolio=PortfolioContext.model_validate(HOLDING))
     assert "120" in state["portfolio_context"]
     assert graph.create_run_state("AAPL", "2026-08-14")["portfolio_context"] == ""
+
+
+@pytest.mark.unit
+def test_create_run_state_distinguishes_flat_from_missing_portfolio(tmp_path, fictional_reference_price):
+    graph = _bare_graph(tmp_path)
+    flat = graph.create_run_state("AAPL", "2026-08-14", portfolio=PortfolioContext())
+    missing = graph.create_run_state("AAPL", "2026-08-14")
+    assert flat["current_position_quantity"] == 0
+    assert missing["current_position_quantity"] is None
 
 
 @pytest.mark.unit
@@ -174,8 +197,14 @@ def test_decision_agents_see_the_portfolio(module, factory, monkeypatch):
             from langchain_core.messages import AIMessage
             return AIMessage("Rating: Hold\n\nnothing to do")
 
-        def with_structured_output(self, *a, **k):
-            raise NotImplementedError  # force the free-text path
+        def with_structured_output(self, schema, **kwargs):
+            from types import SimpleNamespace
+
+            from tests.decision_fixtures import decision_for
+            def invoke(prompt):
+                self.invoke(prompt)
+                return decision_for(schema)
+            return SimpleNamespace(invoke=invoke)
 
     state = {
         "company_of_interest": "AAPL", "trade_date": "2026-08-14", "asset_type": "stock",
@@ -204,7 +233,7 @@ def test_research_team_stays_blind_to_the_portfolio():
 
 
 @pytest.mark.unit
-def test_completed_run_clears_the_checkpoint_it_wrote(tmp_path, monkeypatch):
+def test_completed_run_clears_the_checkpoint_it_wrote(tmp_path, monkeypatch, fictional_reference_price):
     """The clear must key on the same portfolio the run was checkpointed under.
 
     Keyed on a different one it deletes nothing, and the next identical call

@@ -1,3 +1,4 @@
+import os
 import sys
 from enum import StrEnum
 from typing import Annotated
@@ -68,6 +69,38 @@ def analyze(
         None, "--html/--no-html",
         help="Save the report as one HTML page too, complete_report.html, without asking (default: yes)",
     ),
+    debate_rounds: int | None = typer.Option(
+        None, "--debate-rounds",
+        help="Max rounds for bull/bear research debate (overrides env and config)",
+    ),
+    risk_rounds: int | None = typer.Option(
+        None, "--risk-rounds",
+        help="Max rounds for risk management debate (overrides env and config)",
+    ),
+    research_depth: int | None = typer.Option(
+        None, "--research-depth",
+        help="Research depth level (1=quick, 3=medium, 5=deep; sets debate/risk rounds)",
+    ),
+    runs: int = typer.Option(
+        int(os.environ.get("TRADINGAGENTS_RUNS") or 3), "--runs", "-n",
+        help="Number of repeated runs with the same configuration for stability analysis (default: 3).",
+    ),
+    compare: str | None = typer.Option(
+        None, "--compare",
+        help="Comma-separated tickers for joint comparative analysis, e.g. --compare SPY,QQQ",
+    ),
+    from_cache: bool = typer.Option(
+        False, "--from-cache",
+        help="Reuse cached analyst reports for the same date and only rerun debate and PM decisions.",
+    ),
+    check_pending: bool = typer.Option(
+        False, "--check-pending",
+        help="Check whether pending conditional orders meet execution conditions using latest market data without running LLMs.",
+    ),
+    language: str | None = typer.Option(
+        None, "--language", "-l",
+        help="Output language for reports (e.g. 'zh-CN', 'Chinese', 'English')",
+    ),
 ):
     """Run an analysis. This is what a bare `tradingagents` does.
 
@@ -76,20 +109,67 @@ def analyze(
     """
     if ctx.invoked_subcommand is not None:
         return
+
+    target_lang = language or DEFAULT_CONFIG.get("output_language", "zh-CN")
+
+    if check_pending:
+        from tradingagents.pending_checker import check_pending_orders
+        check_pending_orders(as_of_date=date, output_language=target_lang)
+        raise typer.Exit(code=0)
+
     if clear_checkpoints:
-        from tradingagents.graph.checkpointer import clear_all_checkpoints
-        n = clear_all_checkpoints(DEFAULT_CONFIG["data_cache_dir"])
+        from tradingagents.graph.checkpointer import clear_all_checkpoints_with_skipped
+
+        n, skipped = clear_all_checkpoints_with_skipped(DEFAULT_CONFIG["data_cache_dir"])
         console.print(f"[yellow]Cleared {n} checkpoint(s).[/yellow]")
+        if skipped:
+            console.print(f"[yellow]Skipped active checkpoint(s): {', '.join(skipped)}.[/yellow]")
+
+    # Holdings are read only from an explicit --portfolio; no env, config or local file is picked up.
     portfolio_context = None
     if portfolio:
         try:
             portfolio_context = load_portfolio(portfolio)
-        except ValueError as exc:
-            console.print(f"[red]{exc}[/red]")
+        except Exception as exc:
+            console.print(f"[red]Error loading portfolio from '{portfolio}': {exc}[/red]")
             raise typer.Exit(code=1) from None
 
     try:
-        flags = {"ticker": ticker, "date": date, "analysts": analysts, "save": save, "show": show, "html": html}
+        flags = {
+            "from_cli": True,
+            "ticker": ticker,
+            "compare": compare,
+            "from_cache": from_cache,
+            "date": date,
+            "language": language,
+            "analysts": analysts,
+            "save": save,
+            "show": show,
+            "html": html,
+        }
+        if runs is not None:
+            flags["runs"] = runs
+        if debate_rounds is not None:
+            flags["debate_rounds"] = debate_rounds
+        if risk_rounds is not None:
+            flags["risk_rounds"] = risk_rounds
+        if research_depth is not None:
+            flags["research_depth"] = research_depth
+        from tradingagents.dataflows.reference_price import market_session_state
+
+        session = market_session_state()
+        if session["is_open"]:
+            console.print(
+                f"[yellow]US market is open ({escape(session['et_time'])}).[/yellow] "
+                "Intraday prints are reference-only and excluded from every calculation; "
+                "the reference price is the last completed close."
+            )
+            if sys.stdin.isatty():
+                if not typer.confirm("Continue the analysis during the trading session?", default=True):
+                    raise typer.Exit(code=0)
+            else:
+                console.print("[yellow]Non-interactive run: continuing automatically.[/yellow]")
+
         run_analysis(checkpoint=checkpoint, portfolio=portfolio_context, flags=flags)
     except _NO_CONSOLE_ERRORS:
         # A terminal with no console buffer cannot host the interactive prompts.
@@ -166,7 +246,7 @@ Plan = StrEnum("Plan", {name: name for name in SIGNED_IN_PROVIDERS})
 
 @app.command()
 def login(plan: Annotated[Plan, typer.Argument(help="The plan to sign in with")]):
-    """Sign in with your ChatGPT Plus or Pro plan, for the chatgpt provider."""
+    """Sign in with an eligible ChatGPT plan, for the chatgpt provider."""
     from tradingagents.llm_clients import chatgpt_auth
 
     try:

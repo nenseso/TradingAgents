@@ -43,6 +43,10 @@ def get_YFin_data_online(
     if data.index.tz is not None:
         data.index = data.index.tz_localize(None)
 
+    # If the trailing bar has no Close (unsettled session), drop it so we don't output empty commas
+    if not data.empty and pd.isna(data["Close"].iloc[-1]):
+        data = data.iloc[:-1]
+
     # Reject a stale frame (e.g. a year-old partial response) before it is
     # formatted into the report. Raises NoMarketDataError, which the router
     # turns into one clear unavailable signal (#1021).

@@ -1,5 +1,145 @@
 # Changelog
 
+## Unreleased
+
+- A run without a portfolio no longer tells the model the position is 0: the
+  decision instructions say the position was not supplied, the Portfolio Manager
+  keeps Underweight/Sell (with no order), and an ETF's cash mandate says "not
+  supplied". Held stocks now get the same-state prior and historical percentiles
+  that unheld ones get, a run with no usable reference price (for example a
+  mistyped ticker) stops before any model call, and track-record rows add
+  `current_quantity`, `research_rating` and `trader_rating`.
+
+- Show available DTB3 cash yields alongside equity benchmarks, and pass cached
+  price-move summaries and SEC filing facts directly to the Research and Portfolio
+  Managers, with an explicit request to explain any effect on scenario probabilities.
+
+- Record package source hashes, Git descriptions and computed PM forecasts; add
+  per-code-version scoreboard comparisons, daily Spearman forecast quality and
+  rerun dispersion while preserving the total and support for older records.
+
+- Add `scripts/scoreboard.py`: it scores logged ratings against always holding, the
+  same-state historical prior alone and the system's own average position, with a
+  t-statistic per decision date, and counts same-day reruns whose rating changed.
+
+- Compute every scenario-derived number in code and format it once: the Research
+  Manager, Trader and Portfolio Manager prompts ask for `{{WEIGHTED_PRICE}}`,
+  `{{EXPECTED_RETURN}}`, `{{EXCESS_VS_CASH}}` and `{{EXCESS_VS_BENCHMARK}}`
+  instead of letting the model calculate, the filled prose and the scenario table
+  share one formatter so they cannot disagree, and the fallback calibration now
+  recognises "estimated / implied / projected return", replaces a divergent number
+  with the code value at display precision (quoting the original in the note) and
+  prints excess returns in percentage points. Calibration only rewrites claims
+  about the analyzed instrument: a clause naming a benchmark, a holding, a peer or
+  another code-shaped word is left alone, excess returns use the benchmark named
+  in the clause, and a named benchmark without a computed value is reported as
+  not calibratable instead of borrowing another benchmark's number. A horizon
+  renders as trading sessions with the calendar-computed end date, a cash primary
+  benchmark no longer prints its excess row twice, and the PM's RM-vs-PM scenario
+  table uses the same number formats.
+
+- Remove the invented fallback values from ETF mode, compare mode and the cash
+  benchmark: no built-in QQQ holdings table, 10-year yield, P/E, earnings growth,
+  fee ratio, fund size, sector weights, FRED DTB3 rate (single-stock runs use it
+  too), scenario returns and probabilities, portfolio value, reference prices,
+  order dates or trigger thresholds. Anything that cannot be fetched or parsed is
+  reported as unavailable with the reason, calculations that need it are skipped
+  (no 0 or default in its place), a PM pending order without its own date and
+  structured condition is downgraded to HOLD, and compare mode takes its cash
+  yield from the same DTB3 source as the single-stock flow. The strict hard-coding
+  scan now covers `compare_flow.py` and passes with a function-level allowlist.
+
+- Cross-check the news against the fundamentals report only when metric, basis,
+  period and currency all match: parse 亿/万/万亿 at their real scale, keep
+  single-letter units case-sensitive, and render matches, conflicts and
+  uncompared figures separately so "nothing was compared" is never reported as
+  verification.
+
+
+- Add `scripts/backfill_track_record.py`: score past ratings from the reports on disk
+  (both report layouts, one record per ticker/date/rating) against the first close after
+  the analysis date, with 5/20-day and to-date returns and excess over QQQ and SPY, a
+  per-rating summary, and the TRACK_RECORD section of the dashboard. Unparseable reports
+  and tickers without prices are listed as such, never scored or filled in.
+- Remove the built-in market data and invented provenance from the single-stock
+  flow: earnings dates now come only from an optional user-verified overrides file
+  (`earnings_overrides_path`, labelled `user-verified` with its source URL), FRED
+  reports "unavailable" instead of fabricated fallback series, and the hard-coded
+  guidance, segment consensus, executive event, forecast numbers and prompt examples
+  are gone. Missing data is reported as unavailable rather than filled in.
+- Resolve one reference price per run (the last completed session close) for
+  technicals, valuation, research, trader, risk and PM; label intraday prints as
+  reference-only and exclude them from calculations; recover a missing session from
+  a second vendor before falling back, with a dated degradation warning. Calibration
+  preserves analyst wording and appends code values. The report header shows run and
+  render times, and the CLI warns and asks before running during the US session.
+- Calibrate Chinese-language expected returns, weighted prices and excess returns in
+  Research Manager / Portfolio Manager prose (with the matched snippet). Parse the
+  prior-year "Excluding..." adjustment too and compare adjusted EPS / operating
+  income year over year on a like-for-like basis.
+- Parse the 8-K "Excluding this charge" disclosure and report GAAP and adjusted
+  figures side by side; compare consensus only on a matching, explicitly stated
+  basis. Cache market breadth under (as_of, last completed session) and state the
+  data date. Compute each risk debater's expected return from its own price ranges
+  and inject it (no model point returns). Query prediction markets once per short
+  topic.
+- Read earnings-release income statements by their header periods (colspan-aware
+  grid), cross-check the prior-year column against last year's filing and the stated
+  YoY against the two columns, and generate released-result summaries only from the
+  filing (revenue, operating income/margin, diluted EPS; "未能解析" on failure).
+  Beat/miss claims require a sourced, dated consensus; the ETF calendar reuses the
+  single-stock earnings-date correction (MU 2026-12-16, estimated); calibration
+  notes quote the matched source text and cover bull/bear researchers; a zero
+  position with shorting disabled publishes Hold.
+- ETF mode: resolve each top-10 constituent's earnings date through the same
+  issuer-IR/8-K chain as single-stock mode, mark releases before the run date as
+  released and summarise their results, scan the 48 hours before the run for Form
+  8-K and earnings press releases, give the sentiment analyst the authoritative
+  event calendar (it wins over conflicting headline dates), value holdings at the
+  same completed-session close the technical analysis uses, report holdings
+  provenance without claiming verification while validation warnings stand, and
+  calibrate the scenario arithmetic in all three risk debaters' text.
+- Follow-up P0: enforce one strict typed target contract across Research Manager,
+  Trader and Portfolio Manager with two attempts and PARSE_ERROR fail-closed behavior.
+- Add dated portfolio valuation, sector concentration, QQQ benchmark sourcing,
+  60-session horizon enforcement, tie-break-aware order conversion and exact
+  track-record action/quantity persistence.
+- Add SQLite StockTwits observations, suspicious earnings-date checks, issuer
+  prepared remarks, peer mappings, news acquisition metrics and typed risk-round
+  consensus early termination.
+
+- Require typed target decisions from Research Manager, Trader and Portfolio
+  Manager. Retry parsing once, then report PARSE_ERROR without prose fallback or
+  an executable order. Old target-free checkpoints start fresh.
+- Add shares/weight/delta_pct target conversion, symmetric half-share tie breaks,
+  and a full target-to-order audit chain; track the same final action/quantity.
+- Value all holdings at dated unadjusted closes, share portfolio/sector weights,
+  and supply one evaluation horizon and a sourced QQQ estimate to all agents.
+- Enrich earnings releases with linked management remarks and verify publication
+  dates. Add nested reconciliation tool schemas and report-body language tests.
+- Add default business-peer news mappings and persistent full-text/summary/
+  headline-only metrics. Flag suspicious earnings dates against exchange holidays
+  and four same-season release dates.
+- Persist each current StockTwits observation in SQLite, migrate dated JSON
+  samples, and stop the default two-round risk debate after typed consensus.
+
+- P2: Use same-month YoY macro inflation, filter low-liquidity prediction markets, default reports to zh-CN/QQQ, and record bounded run configuration hashes.
+
+- P1-4: Add provenance-aware event calendars with historical schedule-vintage filtering.
+
+- P1-2: Add dated 7/60-day news coverage, related-entity scanning, summaries and headline-only markers.
+- P1-3: Harden StockTwits retries/diagnostics and add an observed-history baseline with honest coverage gaps.
+
+- P1-1: Add symmetric evidence guidance, validated scenarios, and forward-return tracking.
+
+- P0-3: Separate typed targets and ratings from deterministic executable orders.
+
+- P0-2: Add metric period/definition reconciliation and future-insider-record filtering.
+
+- P0-1: Read point-in-time SEC 8-K earnings-release exhibits, retaining tables,
+  priority sections, source links and filing dates with bounded context.
+
+
 All notable changes to TradingAgents are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),

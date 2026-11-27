@@ -1,5 +1,6 @@
 from tradingagents.agents.context import (
-    get_instrument_context_from_state,
+    analysis_messages,
+    get_decision_instruction,
     get_language_instruction,
     opponent_argument_or_opening,
     report_or_absent,
@@ -19,7 +20,6 @@ def create_bear_researcher(llm):
         sentiment_report = report_or_absent(state["sentiment_report"], "sentiment")
         news_report = report_or_absent(state["news_report"], "news")
         fundamentals_report = report_or_absent(state["fundamentals_report"], "fundamentals")
-        instrument_context = get_instrument_context_from_state(state)
         asset_type = state.get("asset_type", "stock")
         target_label = "stock" if asset_type == "stock" else "asset"
         fundamentals_label = (
@@ -28,7 +28,7 @@ def create_bear_researcher(llm):
             else "Asset fundamentals report (may be unavailable for crypto)"
         )
 
-        prompt = f"""You are a Bear Analyst making the case against investing in the {target_label}. Your goal is to present a well-reasoned argument emphasizing risks, challenges, and negative indicators. Leverage the provided research and data to highlight potential downsides and counter bullish arguments effectively.
+        instructions = f"""You are a Bear Analyst making the case against investing in the {target_label}. Your goal is to present a well-reasoned argument emphasizing risks, challenges, and negative indicators. Leverage the provided research and data to highlight potential downsides and counter bullish arguments effectively.
 
 Key points to focus on:
 
@@ -38,21 +38,33 @@ Key points to focus on:
 - Bull Counterpoints: Critically analyze the bull argument with specific data and sound reasoning, exposing weaknesses or over-optimistic assumptions.
 - Engagement: Present your argument in a conversational style, directly engaging with the bull analyst's points and debating effectively rather than simply listing facts.
 
-Resources available:
+Use this information to deliver a compelling bear argument, refute the bull's claims, and engage in a dynamic debate that demonstrates the risks and weaknesses of investing in the {target_label}.
+""" + get_language_instruction(state) + get_decision_instruction()
 
-{instrument_context}
-Market research report: {market_research_report}
+        evidence = f"""Market research report: {market_research_report}
 Social media sentiment report: {sentiment_report}
 Latest world affairs news: {news_report}
 {fundamentals_label}: {fundamentals_report}
 Conversation history of the debate: {history}
-Last bull argument: {current_response}
-Use this information to deliver a compelling bear argument, refute the bull's claims, and engage in a dynamic debate that demonstrates the risks and weaknesses of investing in the {target_label}.
-""" + get_language_instruction()
+Last bull argument: {current_response}"""
+        response = llm.invoke(analysis_messages(state, instructions, evidence))
 
-        response = llm.invoke(prompt)
+        content = response.content or ""
+        ref_price = (
+            (state.get("portfolio_valuation") or {}).get("instrument_price")
+            or state.get("reference_price")
+            or (state.get("market_data") or {}).get("current_price")
+        )
+        from tradingagents.agents.decision_contract import calibrate_research_debate_text
 
-        argument = f"Bear Analyst: {response.content}"
+        calibrated_content = calibrate_research_debate_text(
+            content,
+            reference_price=ref_price,
+            benchmark_expected_return=state.get("benchmark_estimate") or {},
+        )
+        calibrated_content = calibrated_content.replace("\\n", "\n")
+
+        argument = f"Bear Analyst: {calibrated_content}"
 
         new_investment_debate_state = {
             "history": history + "\n" + argument,

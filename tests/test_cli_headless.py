@@ -129,6 +129,25 @@ def test_a_missing_key_without_a_terminal_names_the_variable(monkeypatch, capsys
 
 
 @pytest.mark.unit
+def test_holdings_are_not_read_unless_passed(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    from cli import main as cli_main
+
+    (tmp_path / "position-advisor").mkdir()
+    (tmp_path / "position-advisor" / "portfolio.json").write_text('{"positions": [{"ticker": "NVDA", "quantity": 1}]}')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TRADINGAGENTS_PORTFOLIO", str(tmp_path / "position-advisor" / "portfolio.json"))
+    seen = {}
+    monkeypatch.setattr(cli_main, "run_analysis", lambda **kw: seen.update(kw))
+
+    result = CliRunner().invoke(cli_main.app, ["--ticker", "NVDA", "--date", "2026-09-23", "--no-save", "--no-show"])
+
+    assert result.exit_code == 0, result.output
+    assert seen["portfolio"] is None
+
+
+@pytest.mark.unit
 def test_the_command_passes_its_flags_to_the_run(monkeypatch):
     from typer.testing import CliRunner
 
@@ -141,7 +160,8 @@ def test_the_command_passes_its_flags_to_the_run(monkeypatch):
                                                "--analysts", "market,news", "--save", "--no-show"])
 
     assert result.exit_code == 0, result.output
-    assert seen["flags"] == {**FLAGS, "html": None}
+    assert seen["flags"] == {**FLAGS, "html": None, "from_cli": True, "compare": None,
+                             "from_cache": False, "language": None, "runs": 3}
 
 
 @pytest.mark.unit

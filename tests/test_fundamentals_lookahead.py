@@ -82,7 +82,10 @@ class TestYFinanceHistoricalRun:
     def test_the_request_is_not_even_made(self):
         # The response would only be discarded; skipping it also avoids burning
         # vendor quota on a call whose result cannot be used.
+        # The point-in-time block reads the as-of close and filings by design;
+        # stubbed so this pins only the live-profile request.
         with mock.patch.object(date_window, "get_current_date", return_value=_TODAY), \
+             mock.patch.object(yahoo_fundamentals, "compute_point_in_time_valuation_block", return_value=""), \
              mock.patch.object(yahoo_market.yf, "Ticker") as tk:
             yahoo_fundamentals.get_fundamentals("AAPL", _PAST)
         tk.assert_not_called()

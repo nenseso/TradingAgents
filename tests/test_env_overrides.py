@@ -137,3 +137,13 @@ def test_unknown_env_var_is_ignored(monkeypatch):
         TRADINGAGENTS_NONEXISTENT_KEY="oops",
     )
     assert "nonexistent_key" not in config
+
+
+def test_decision_config_nullable_numbers_and_shared_horizon(monkeypatch):
+    config = _config_with_env(monkeypatch,
+        TRADINGAGENTS_MAX_POSITION_WEIGHT="null",
+        TRADINGAGENTS_BENCHMARK_EXPECTED_RETURN="0.04",
+        TRADINGAGENTS_EVALUATION_HORIZON_DAYS="20")
+    assert config["max_position_weight"] is None
+    assert config["benchmark_expected_return"] == .04
+    assert config["evaluation_horizon_days"] == 20

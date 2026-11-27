@@ -28,6 +28,15 @@ _REPORTS = {
 
 def _capturing_llm(captured: dict):
     llm = MagicMock()
+    from types import SimpleNamespace
+
+    from tests.decision_fixtures import decision_for
+    def bind(schema, **kwargs):
+        def invoke(prompt):
+            captured["prompt"] = prompt
+            return decision_for(schema)
+        return SimpleNamespace(invoke=invoke)
+    llm.with_structured_output.side_effect = bind
     llm.invoke.side_effect = lambda prompt: (
         captured.__setitem__("prompt", prompt) or MagicMock(content="argument")
     )
@@ -73,7 +82,7 @@ def test_helper_marks_empty_and_passes_through():
 def test_researcher_opening_has_no_phantom_opponent(factory, opponent):
     captured = {}
     factory(_capturing_llm(captured))(_investment_state(""))
-    assert "has not spoken yet" in captured["prompt"]
+    assert "has not spoken yet" in captured["prompt"][-1].content
 
 
 @pytest.mark.unit
@@ -81,8 +90,8 @@ def test_researcher_passes_real_opponent_argument():
     captured = {}
     state = _investment_state("Bear Analyst: valuation is stretched")
     create_bull_researcher(_capturing_llm(captured))(state)
-    assert "valuation is stretched" in captured["prompt"]
-    assert "has not spoken yet" not in captured["prompt"]
+    assert "valuation is stretched" in captured["prompt"][-1].content
+    assert "has not spoken yet" not in captured["prompt"][-1].content
 
 
 # --- risk debators ----------------------------------------------------------
@@ -95,7 +104,7 @@ def test_risk_opening_has_no_phantom_opponent(factory):
     captured = {}
     factory(_capturing_llm(captured))(_risk_state())
     # Both opponent slots were empty -> two opening markers, no fabricated args.
-    assert captured["prompt"].count("has not spoken yet") == 2
+    assert captured["prompt"][-1].content.count("has not spoken yet") == 2
 
 
 @pytest.mark.unit
@@ -106,6 +115,6 @@ def test_risk_passes_real_opponent_arguments():
         current_neutral_response="Neutral Analyst: hold steady",
     )
     create_aggressive_debator(_capturing_llm(captured))(state)
-    assert "trim risk" in captured["prompt"]
-    assert "hold steady" in captured["prompt"]
-    assert "has not spoken yet" not in captured["prompt"]
+    assert "trim risk" in captured["prompt"][-1].content
+    assert "hold steady" in captured["prompt"][-1].content
+    assert "has not spoken yet" not in captured["prompt"][-1].content

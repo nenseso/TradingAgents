@@ -28,7 +28,7 @@ def _bare_graph(tmp_path):
 @pytest.mark.unit
 def test_record_decision_appends_a_pending_entry(tmp_path):
     graph = _bare_graph(tmp_path)
-    graph.record_decision("NVDA", "2026-01-10", {"final_trade_decision": "Rating: Buy\n\nBuy NVDA."})
+    graph.record_decision("NVDA", "2026-01-10", {"final_trade_decision": "Rating: Buy\n\nBuy NVDA.", "final_rating":"Buy"})
     entries = graph.memory_log.load_entries()
     assert [(e["ticker"], e["pending"], e["rating"]) for e in entries] == [("NVDA", True, "Buy")]
 
@@ -49,7 +49,7 @@ class _FakeGraph:
         self.calls = []
         self.graph = self
         self.propagator = self
-        self.resuming = resuming      # None: checkpointing off
+        self.checkpoint_mode = resuming      # None: checkpointing off
         self._resuming = False
 
     def create_run_state(self, ticker, trade_date, asset_type="stock", portfolio=None):
@@ -63,11 +63,12 @@ class _FakeGraph:
         return {}
 
     def begin_checkpoint(self, *a, **k):
-        self._resuming = bool(self.resuming)
-        return None if self.resuming is None else "thread"
+        self._resuming = bool(self.checkpoint_mode)
+        return None if self.checkpoint_mode is None else "thread"
 
-    def checkpoint_input(self, state):
-        return state
+    @property
+    def resuming(self):
+        return self._resuming
 
     def clear_checkpoint_on_success(self, *a, **k):
         self.calls.append(("clear_checkpoint",))
@@ -76,6 +77,7 @@ class _FakeGraph:
         pass
 
     def stream_run(self, graph_input, **kwargs):
+        self.graph_input = graph_input
         yield [], {"messages": [], "market_report": "M"}
         yield [], {"messages": [], "final_trade_decision": "Rating: Buy\n\nBuy NVDA.", "final_rating": "Buy"}
 
@@ -116,7 +118,7 @@ class _FakeBuffer:
         self.agent_status[agent] = status
 
 
-def _run_cli(monkeypatch, tmp_path, fake):
+def _run_cli(monkeypatch, tmp_path, fake, *, ticker="NVDA"):
     """Drive run_analysis against ``fake``; returns the message buffer."""
     import cli.main as m
     from cli.models import AnalystType
@@ -128,7 +130,7 @@ def _run_cli(monkeypatch, tmp_path, fake):
     monkeypatch.setattr(cli_run, "update_display", lambda *a, **k: None)
     monkeypatch.setattr(cli_run, "Live", _NullLive)
     monkeypatch.setattr(cli_run, "get_user_selections", lambda flags=None: {
-        "ticker": "NVDA", "analysis_date": "2026-01-10",
+        "ticker": ticker, "analysis_date": "2026-01-10",
         "analysts": [AnalystType.MARKET], "asset_type": "stock",
     })
     monkeypatch.setattr(cli_run, "_build_run_config", lambda selections, checkpoint: {
@@ -160,6 +162,15 @@ def test_the_cli_run_says_whether_it_resumed(tmp_path, monkeypatch, resuming, sa
     buffer = _run_cli(monkeypatch, tmp_path, _FakeGraph(resuming=resuming))
 
     assert any(said in text.lower() for _, kind, text in buffer.messages if kind == "System")
+
+
+@pytest.mark.unit
+def test_t16a_cli_checkpoint_resume_skips_initial_price_reads(tmp_path, monkeypatch):
+    fake = _FakeGraph(resuming=True)
+    _run_cli(monkeypatch, tmp_path, fake, ticker="ACME")
+
+    assert not any(call[0] == "create_run_state" for call in fake.calls)
+    assert fake.graph_input is None
 
 
 @pytest.mark.unit

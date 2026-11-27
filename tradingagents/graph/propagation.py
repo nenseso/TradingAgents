@@ -18,6 +18,8 @@ class Propagator:
         past_context: str = "",
         instrument_context: str = "",
         portfolio_context: str = "",
+        current_position_quantity: float | None = None,
+        execution_config: dict | None = None,
     ) -> dict[str, Any]:
         """Create the initial state for the agent graph.
 
@@ -36,6 +38,28 @@ class Propagator:
             "past_context": past_context,
             "memory_note": "",
             "portfolio_context": portfolio_context,
+            "current_position_quantity": current_position_quantity,
+            "execution_config": execution_config or {},
+            "execution_context": "",
+            "decision_error": "",
+            "final_parse_error": "",
+            "final_decision": {},
+            "final_order": {},
+            "final_rating": "",
+            "final_time_horizon": None,
+            "trader_decision": {},
+            "research_target": {},
+            "investment_plan": "",
+            "trader_investment_plan": "",
+            "final_trade_decision": "",
+            "run_context": "",
+            "evaluation_horizon_days": 60,
+            "benchmark_estimate": {},
+            "output_language": "zh-CN",
+            "portfolio_valuation": {},
+            "portfolio_valuation_context": "",
+            "look_through_context": "",
+            "event_calendar": "",
             "investment_debate_state": InvestDebateState(
                 {
                     "bull_history": "",
@@ -56,6 +80,8 @@ class Propagator:
                     "current_conservative_response": "",
                     "current_neutral_response": "",
                     "count": 0,
+                    "recommendations": {},
+                    "consensus": False,
                 }
             ),
             "market_report": "",

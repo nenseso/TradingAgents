@@ -38,7 +38,7 @@ from cli.prompts import (
     select_shallow_thinking_agent,
 )
 from tradingagents.default_config import DEFAULT_CONFIG
-from tradingagents.llm_clients.factory import REASONING_EFFORT_PROVIDERS
+from tradingagents.llm_clients.factory import EFFORT_PROVIDERS, REASONING_EFFORT_PROVIDERS
 from tradingagents.llm_clients.openai_client import check_endpoint
 
 
@@ -229,17 +229,29 @@ def _prompt_selections(prefs, flags):
         f"[green]Selected analysts:[/green] {', '.join(analyst.value for analyst in selected_analysts)}"
     )
 
-    # Step 5: Research depth (skipped when both round counts are set via env).
+    # Step 5: Research depth (CLI flag > env > prompt).
     # Research depth maps to the debate + risk round counts; when both are
-    # supplied through TRADINGAGENTS_MAX_DEBATE_ROUNDS / _MAX_RISK_ROUNDS we keep
-    # the run non-interactive and honor the env values (#977).
-    if depth_from_env():
+    # supplied through flags or TRADINGAGENTS_MAX_DEBATE_ROUNDS / _MAX_RISK_ROUNDS we keep
+    # the run non-interactive and honor the values.
+    if flags.get("research_depth") is not None:
+        selected_research_depth = int(flags["research_depth"])
+        console.print(
+            f"[green]✓ Research depth from CLI flag:[/green] {selected_research_depth}"
+        )
+    elif flags.get("debate_rounds") is not None or flags.get("risk_rounds") is not None:
+        selected_research_depth = int(flags.get("debate_rounds") or flags.get("risk_rounds") or 1)
+        console.print(
+            f"[green]✓ Debate rounds from CLI flag:[/green] debate={flags.get('debate_rounds')} / risk={flags.get('risk_rounds')}"
+        )
+    elif depth_from_env():
         selected_research_depth = DEFAULT_CONFIG["max_debate_rounds"]
         console.print(
             f"[green]✓ Research depth from environment:[/green] "
             f"{DEFAULT_CONFIG['max_debate_rounds']} debate / "
             f"{DEFAULT_CONFIG['max_risk_discuss_rounds']} risk rounds"
         )
+    elif flags.get("from_cli"):
+        selected_research_depth = DEFAULT_CONFIG["max_debate_rounds"]
     else:
         console.print(
             create_question_box(
@@ -347,7 +359,7 @@ def _prompt_selections(prefs, flags):
             "Reasoning effort", "Step 8: Reasoning Effort",
             "Configure OpenAI reasoning effort level", ask_openai_reasoning_effort,
         )
-    elif provider_lower == "anthropic":
+    elif provider_lower in EFFORT_PROVIDERS:
         anthropic_effort = thinking_value_or_prompt(
             "TRADINGAGENTS_ANTHROPIC_EFFORT", "anthropic_effort",
             "Claude effort", "Step 8: Effort Level",
@@ -368,6 +380,9 @@ def _prompt_selections(prefs, flags):
         "openai_reasoning_effort": reasoning_effort,
         "anthropic_effort": anthropic_effort,
         "output_language": output_language,
+        "flags_debate_rounds": flags.get("debate_rounds"),
+        "flags_risk_rounds": flags.get("risk_rounds"),
+        "flags_research_depth": flags.get("research_depth"),
     }
 
 

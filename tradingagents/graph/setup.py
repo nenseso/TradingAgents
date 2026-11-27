@@ -1,8 +1,9 @@
 import logging
 from collections import Counter
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 
@@ -20,8 +21,10 @@ from tradingagents.agents import (
     create_sentiment_analyst,
     create_trader,
 )
+from tradingagents.agents.analysts.fundamentals_analyst import tools_for_asset
 from tradingagents.agents.analysts.turn import WRAP_UP
 from tradingagents.agents.state import AgentState
+from tradingagents.agents.tool_audit import merge_audit_records, tool_result_records
 
 from .analyst_execution import build_analyst_execution_plan
 from .conditional_logic import ConditionalLogic
@@ -50,16 +53,32 @@ def _tools_or_done(state) -> str:
     return "tools" if state["messages"][-1].tool_calls else END
 
 
-def _analyst_graph(spec, agent, max_tool_rounds: int):
+def _check_fundamentals_tool(request, execute):
+    mode = "etf" if request.state.get("asset_type") == "etf" else "stock"
+    call = request.tool_call
+    if call["name"] in {tool.name for tool in tools_for_asset(mode)}:
+        return execute(request)
+    return ToolMessage(
+        content=f"Tool '{call['name']}' is not permitted in {mode} mode.",
+        name=call["name"],
+        tool_call_id=call["id"],
+        status="error",
+    )
+
+
+def _analyst_graph(spec, agent, max_tool_rounds: int, *, audit_enabled: bool = False):
     """One analyst as a graph of its own: the model and its tools, on a private message history.
 
-    It returns only its report, so analysts running side by side never write the
-    same key, and its tool calls never reach the other analysts' messages. After
+    It returns its report and, when enabled, audit records. Its tool messages
+    never reach the other analysts. After
     ``max_tool_rounds`` rounds of tool calls it is told to write its report, and
     that turn ends it whatever it answers, so a model that keeps calling tools
     cannot run the graph into its recursion limit (#1420).
     """
-    output = TypedDict(f"{spec.key.capitalize()}Report", {spec.report_key: str})
+    fields = {spec.report_key: str}
+    if audit_enabled:
+        fields["tool_audit_records"] = Annotated[list[dict], merge_audit_records]
+    output = TypedDict(f"{spec.key.capitalize()}Report", fields)
     graph = StateGraph(AgentState, output_schema=output)
     graph.add_node("agent", agent)
     graph.add_edge(START, "agent")
@@ -82,7 +101,22 @@ def _analyst_graph(spec, agent, max_tool_rounds: int):
                        spec.agent_node, max_tool_rounds, repeated)
         return agent({**state, "messages": [*state["messages"], HumanMessage(WRAP_UP)]})
 
-    graph.add_node("tools", ToolNode(list(spec.tools)))
+    guard = _check_fundamentals_tool if spec.key == "fundamentals" else None
+    tool_node = ToolNode(list(spec.tools), wrap_tool_call=guard)
+
+    def audited_tools(state, config: RunnableConfig):
+        update = tool_node.invoke(state, config)
+        # The configured analyst tools return ToolMessages. Preserve LangGraph
+        # command semantics if a future tool uses them.
+        if not isinstance(update, dict):
+            return update
+        messages = state["messages"]
+        return {
+            **update,
+            "tool_audit_records": tool_result_records(spec, rounds(messages), messages[-1].tool_calls, update["messages"]),
+        }
+
+    graph.add_node("tools", audited_tools if audit_enabled else tool_node)
     graph.add_node("wrap_up", wrap_up)
     graph.add_conditional_edges("agent", _tools_or_done, ["tools", END])
     graph.add_conditional_edges("tools", more_or_wrap_up, ["agent", "wrap_up"])
@@ -99,12 +133,14 @@ class GraphSetup:
         deep_thinking_llm: Any,
         conditional_logic: ConditionalLogic,
         max_tool_rounds: int,
+        audit_enabled: bool = False,
     ):
         """Initialize with required components."""
         self.quick_thinking_llm = quick_thinking_llm
         self.deep_thinking_llm = deep_thinking_llm
         self.conditional_logic = conditional_logic
         self.max_tool_rounds = max_tool_rounds
+        self.audit_enabled = audit_enabled
 
     def setup_graph(
         self, selected_analysts=("market", "social", "news", "fundamentals"), memory_node=None
@@ -123,27 +159,28 @@ class GraphSetup:
         plan = build_analyst_execution_plan(selected_analysts)
 
         analyst_factories = {
-            "market": lambda: create_market_analyst(self.quick_thinking_llm),
-            "social": lambda: create_sentiment_analyst(self.quick_thinking_llm),
-            "news": lambda: create_news_analyst(self.quick_thinking_llm),
-            "fundamentals": lambda: create_fundamentals_analyst(self.quick_thinking_llm),
+            "market": create_market_analyst,
+            "social": create_sentiment_analyst,
+            "news": create_news_analyst,
+            "fundamentals": create_fundamentals_analyst,
         }
 
         bull_researcher_node = create_bull_researcher(self.quick_thinking_llm)
         bear_researcher_node = create_bear_researcher(self.quick_thinking_llm)
-        research_manager_node = create_research_manager(self.deep_thinking_llm)
-        trader_node = create_trader(self.quick_thinking_llm)
+        research_manager_node = create_research_manager(self.deep_thinking_llm, quick_llm=self.quick_thinking_llm)
+        trader_node = create_trader(self.quick_thinking_llm, quick_llm=self.quick_thinking_llm)
 
         aggressive_analyst = create_aggressive_debator(self.quick_thinking_llm)
         neutral_analyst = create_neutral_debator(self.quick_thinking_llm)
         conservative_analyst = create_conservative_debator(self.quick_thinking_llm)
-        portfolio_manager_node = create_portfolio_manager(self.deep_thinking_llm)
+        portfolio_manager_node = create_portfolio_manager(self.deep_thinking_llm, quick_llm=self.quick_thinking_llm)
 
         workflow = StateGraph(AgentState)
 
         for spec in plan.specs:
+            agent = analyst_factories[spec.key](self.quick_thinking_llm, audit_enabled=self.audit_enabled)
             workflow.add_node(spec.agent_node,
-                              _analyst_graph(spec, analyst_factories[spec.key](), self.max_tool_rounds))
+                              _analyst_graph(spec, agent, self.max_tool_rounds, audit_enabled=self.audit_enabled))
 
         workflow.add_node("Bull Researcher", bull_researcher_node)
         workflow.add_node("Bear Researcher", bear_researcher_node)
@@ -172,8 +209,14 @@ class GraphSetup:
                 self.conditional_logic.should_continue_debate,
                 DEBATE_PATH_MAP,
             )
-        workflow.add_edge("Research Manager", "Trader")
-        workflow.add_edge("Trader", "Aggressive Analyst")
+        workflow.add_conditional_edges(
+            "Research Manager", lambda state: "Portfolio Manager" if state.get("decision_error") else "Trader",
+            {"Portfolio Manager": "Portfolio Manager", "Trader": "Trader"},
+        )
+        workflow.add_conditional_edges(
+            "Trader", lambda state: "Portfolio Manager" if state.get("decision_error") else "Aggressive Analyst",
+            {"Portfolio Manager": "Portfolio Manager", "Aggressive Analyst": "Aggressive Analyst"},
+        )
         # All three risk edges share the complete RISK_ANALYSIS_PATH_MAP (#1088).
         for risk_node in ("Aggressive Analyst", "Conservative Analyst", "Neutral Analyst"):
             workflow.add_conditional_edges(

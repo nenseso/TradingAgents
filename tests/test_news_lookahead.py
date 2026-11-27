@@ -220,6 +220,74 @@ def test_a_quote_feed_with_articles_is_not_searched(monkeypatch):
 
 
 @pytest.mark.unit
+def test_a_failing_quote_feed_uses_tagged_search_articles_in_the_window(monkeypatch):
+    searched = _ticker_with([], monkeypatch, search_quotes=("ACME",), search_news=[
+        _tagged("ABOUT ACME", "2026-05-20", "ACME"),
+        _tagged("OTHER COMPANY", "2026-05-20", "OTHER"),
+        _tagged("FUTURE", "2026-05-21", "ACME"),
+        _tagged("STALE", "2026-05-18", "ACME"),
+    ])
+
+    def fail(self, count=20):
+        raise RuntimeError("quote feed is down")
+
+    monkeypatch.setattr(ynews.yf.Ticker, "get_news", fail)
+    out = ynews.get_news_yfinance("ACME", "2026-05-19", "2026-05-20")
+    assert searched == ["ACME"]
+    assert "ABOUT ACME" in out and "Yahoo Finance Search" in out
+    assert all(title not in out for title in ("OTHER COMPANY", "FUTURE", "STALE"))
+
+
+@pytest.mark.unit
+def test_search_accepts_other_equity_classes_only_after_issuer_name_verification(monkeypatch):
+    queries = []
+
+    class Search:
+        def __init__(self, query, **kwargs):
+            queries.append(query)
+            if query == "ACME.A":
+                self.news = [
+                    _tagged("OTHER SHARE CLASS", "2026-05-20", "ACME.B"),
+                    _tagged("ETF", "2026-05-20", "ACME2X"),
+                    _tagged("DIFFERENT ISSUER", "2026-05-20", "ACMEZ"),
+                ]
+                self.quotes = [{"symbol": "ACME.A", "longname": "Acme Holdings Inc.", "quoteType": "EQUITY"}]
+            else:
+                assert query == "Acme Holdings Inc."
+                assert kwargs["news_count"] == 0
+                self.news = []
+                self.quotes = [
+                    {"symbol": "ACME.B", "longname": "Acme Holdings Inc.", "quoteType": "EQUITY"},
+                    {"symbol": "ACME2X", "longname": "Acme Holdings Inc.", "quoteType": "ETF"},
+                    {"symbol": "ACMEZ", "longname": "Acme Software Ltd.", "quoteType": "EQUITY"},
+                ]
+
+    monkeypatch.setattr(ynews.yf, "Search", Search)
+    articles, answered = ynews._search_news("ACME.A", 20)
+    assert answered and queries == ["ACME.A", "Acme Holdings Inc."]
+    assert [article["title"] for article in articles] == ["OTHER SHARE CLASS"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("field", ["news", "quotes"])
+def test_lazy_search_failures_are_wrapped_as_vendor_unavailable(monkeypatch, field):
+    from tradingagents.dataflows.errors import VendorUnavailableError
+
+    class LazySearch:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __getattr__(self, name):
+            if name == field:
+                raise TimeoutError("search read timed out")
+            return []
+
+    monkeypatch.setattr(ynews.yf, "Search", LazySearch)
+    with pytest.raises(VendorUnavailableError, match="TimeoutError"):
+        ynews._search_news("ACME", 20)
+
+
+@pytest.mark.unit
 def test_news_neither_yahoo_source_answers_is_a_vendor_outage(monkeypatch):
     from tradingagents.dataflows.errors import VendorUnavailableError
 
@@ -230,13 +298,19 @@ def test_news_neither_yahoo_source_answers_is_a_vendor_outage(monkeypatch):
 
 
 @pytest.mark.unit
-def test_a_yahoo_news_outage_moves_to_the_next_configured_vendor(monkeypatch):
+@pytest.mark.parametrize("feed_failure", [False, True])
+def test_a_yahoo_news_outage_moves_to_the_next_configured_vendor(monkeypatch, feed_failure):
     from unittest.mock import patch
 
     from tradingagents.dataflows import router
     from tradingagents.dataflows.config import get_config, set_config
 
     _ticker_with([], monkeypatch, search_quotes=())
+    if feed_failure:
+        def fail(self, count=20):
+            raise RuntimeError("quote feed is down")
+
+        monkeypatch.setattr(ynews.yf.Ticker, "get_news", fail)
     calls = []
 
     def other_vendor(*a, **k):

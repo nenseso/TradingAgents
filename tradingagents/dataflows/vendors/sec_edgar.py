@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -40,6 +41,9 @@ _FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
 # A filing history only changes when something new is filed, so one fetch per
 # company per day serves every date a run asks about.
 _CACHE_TTL_SECONDS = 24 * 60 * 60
+_MIN_REQUEST_INTERVAL = 0.11
+_request_lock = threading.Lock()
+_last_request_at = 0.0
 
 # Line items, each with the tags filers use for it, best first. First match wins
 # and values are never summed across tags: a company reporting revenue under two
@@ -99,15 +103,24 @@ def _user_agent() -> str:
     the package version. Set SEC_EDGAR_USER_AGENT to your own name and address
     so SEC can reach you about your traffic rather than the project.
     """
-    configured = os.getenv("SEC_EDGAR_USER_AGENT", "").strip()
+    configured = (os.getenv("SEC_USER_AGENT") or os.getenv("SEC_EDGAR_USER_AGENT") or "").strip()
     return configured or f"TradingAgents/{__version__} (contact@example.com)"
 
 
+def _pace_request() -> None:
+    """Keep this process below SEC's 10 requests-per-second ceiling."""
+    global _last_request_at
+    with _request_lock:
+        delay = _MIN_REQUEST_INTERVAL - (time.monotonic() - _last_request_at)
+        if delay > 0:
+            time.sleep(delay)
+        _last_request_at = time.monotonic()
 
 
 def _fetch_json(url: str) -> dict:
     """Read a public EDGAR document, respecting SEC's identification rule."""
     try:
+        _pace_request()
         response = requests.get(url, headers={"User-Agent": _user_agent()}, timeout=30)
         response.raise_for_status()
         return response.json()
@@ -120,9 +133,12 @@ def _fetch_json(url: str) -> dict:
         raise VendorUnavailableError("SEC EDGAR returned an unreadable response") from exc
 
 
-def _cached_json(url: str, name: str) -> dict:
+def _cached_json(url: str, name: str, max_age_seconds: float | None = None) -> dict:
+    """Cached EDGAR JSON. ``max_age_seconds`` shortens the TTL for a live run that
+    must see a filing posted after the last snapshot."""
     path = Path(get_config()["data_cache_dir"]) / "sec_edgar" / name
-    if path.exists() and time.time() - path.stat().st_mtime < _CACHE_TTL_SECONDS:
+    ttl = _CACHE_TTL_SECONDS if max_age_seconds is None else max_age_seconds
+    if path.exists() and time.time() - path.stat().st_mtime < ttl:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
         except ValueError:

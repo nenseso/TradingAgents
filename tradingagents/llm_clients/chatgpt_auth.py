@@ -1,4 +1,4 @@
-"""Sign in with ChatGPT, so a run uses the person's ChatGPT Plus or Pro plan.
+"""Sign in with ChatGPT, so a run uses the person's eligible ChatGPT plan.
 
 This follows OpenAI's documented flow for open-source apps ("Sign in with ChatGPT":
 developers.openai.com/siwc): dynamic client registration, PKCE, and a loopback
@@ -349,8 +349,9 @@ def sign_in(say: Callable[[str], None] = print, read_line: Callable[[], str] = i
             params["agent_name_hint"] = APP_NAME
         elif account.get("email"):
             params["login_hint"] = account["email"]
-        say("Continue with ChatGPT: open this address and sign in with your Plus or Pro plan:")
+        say("Continue with ChatGPT: open this address and authorize your eligible ChatGPT plan:")
         say(f"{AUTHORIZE_URL}?{urllib.parse.urlencode(params, quote_via=urllib.parse.quote)}")
+        say("Choose the workspace whose plan you want to use; availability is determined by OpenAI.")
         say("If the browser cannot reach this machine, paste here the address it ends up on.")
 
         def read_pasted():

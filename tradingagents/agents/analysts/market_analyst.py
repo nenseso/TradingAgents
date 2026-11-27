@@ -1,7 +1,15 @@
+from langchain_core.messages import HumanMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
 from tradingagents.agents.analysts.turn import take_turn
-from tradingagents.agents.context import get_instrument_context_from_state, get_language_instruction
+from tradingagents.agents.context import (
+    DATA_NOT_INSTRUCTIONS,
+    build_static_instrument_instruction,
+    get_language_instruction,
+    get_runtime_instrument_data_from_state,
+    wrap_untrusted_data,
+)
+from tradingagents.agents.tool_audit import PrefetchAudit
 from tradingagents.agents.tools import get_indicators, get_stock_data, get_verified_market_snapshot
 
 # The tools this analyst is offered; its tool node is built from the same tuple.
@@ -12,11 +20,50 @@ TOOLS = (
 )
 
 
-def create_market_analyst(llm):
+def _get_market_breadth_indicator(ticker: str, as_of_date: str) -> str:
+    """Breadth from the last completed session, with the data date stated."""
+    return _fetch_market_breadth(ticker, as_of_date)[0]
+
+
+def _fetch_market_breadth(ticker: str, as_of_date: str) -> tuple[str, dict | None]:
+    data = None
+    try:
+        from tradingagents.dataflows.market_breadth import get_market_breadth, render_market_breadth
+
+        data = get_market_breadth(ticker, as_of_date)
+        if not data:
+            return f"Market Breadth ({ticker.upper()}): Data unavailable.", None
+        return render_market_breadth(data), data
+    except Exception as exc:
+        return f"Market Breadth indicator unavailable: {exc}", data
+
+
+def create_market_analyst(llm, *, audit_enabled: bool = False):
 
     def market_analyst_node(state):
+        audit = PrefetchAudit("Market Analyst", "market", audit_enabled)
         current_date = state["trade_date"]
-        instrument_context = get_instrument_context_from_state(state)
+        instrument_instruction = build_static_instrument_instruction(
+            state["company_of_interest"], state.get("asset_type", "stock")
+        )
+
+        is_etf = state.get("asset_type") == "etf" or state.get("company_of_interest", "").upper() in ("QQQ", "SPY")
+        breadth_text = ""
+        breadth_data = None
+        if is_etf:
+            ticker_sym = state.get("company_of_interest", "")
+            breadth_text, breadth_data = _fetch_market_breadth(ticker_sym, current_date)
+            audit.add("market_breadth", {"ticker": ticker_sym, "as_of_date": current_date}, breadth_text,
+                      source=(breadth_data or {}).get("source"))
+
+        data = [
+            HumanMessage(content=wrap_untrusted_data(label, body))
+            for label, body in (
+                ("instrument_and_run_context", get_runtime_instrument_data_from_state(state)),
+                ("market_breadth", breadth_text),
+            )
+            if body
+        ]
 
         system_message = (
             """You are a trading assistant tasked with analyzing financial markets. Your role is to select the **most relevant indicators** for a given market condition or trading strategy from the following list. The goal is to choose up to **8 indicators** that provide complementary insights without redundancy. Categories and each category's indicators are:
@@ -45,11 +92,11 @@ Volume-Based Indicators:
 
 - Select indicators that provide diverse and complementary information. Avoid redundancy (e.g., do not select both rsi and stochrsi). Also briefly explain why they are suitable for the given market context. When you tool call, please use the exact name of the indicators provided above as they are defined parameters, otherwise your call will fail. Please make sure to call get_stock_data first to retrieve the CSV that is needed to generate indicators. Then use get_indicators with the specific indicator names.
 
-Before writing the final report, call get_verified_market_snapshot for this ticker and the current date, and treat it as the source of truth for any exact OHLCV, price-level, or indicator-value claim. If another tool's output conflicts with the verified snapshot, flag the discrepancy rather than inventing a reconciled number. Do not claim historical validation, support/resistance bounces, or exact percentage moves unless they are directly supported by tool output with concrete dates and prices.
+Before writing the final report, call get_verified_market_snapshot for this ticker and the current date, and treat it as the source of truth for any exact OHLCV, price-level, or indicator-value claim. If get_verified_market_snapshot indicates Session status: INTRADAY, do NOT call the latest intraday row a 'close'. Treat it as an uncompleted intraday price, use the snapshot's prior completed session close as the reference baseline for technical analysis and trend benchmarks, and explicitly state this intraday status in your report. If another tool's output conflicts with the verified snapshot, flag the discrepancy rather than inventing a reconciled number. Do not claim historical validation, support/resistance bounces, or exact percentage moves unless they are directly supported by tool output with concrete dates and prices.
 
 Write a very detailed and nuanced report of the trends you observe. Provide specific, actionable insights with supporting evidence to help traders make informed decisions."""
             + """ Make sure to append a Markdown table at the end of the report to organize key points in the report, organized and easy to read."""
-            + get_language_instruction()
+            + get_language_instruction(state)
         )
 
         prompt = ChatPromptTemplate.from_messages(
@@ -62,9 +109,10 @@ Write a very detailed and nuanced report of the trends you observe. Provide spec
                     " will help where you left off. Execute what you can to make progress."
                     " Report what your tools support; another agent decides the trade."
                     " You have access to the following tools: {tool_names}."
-                    " Today's date is {current_date}; treat it as 'now' for all analysis and tool-call date ranges. {instrument_context}\n"
-                    "{system_message}",
+                    " Today's date is {current_date}; treat it as 'now' for all analysis and tool-call date ranges. {instrument_instruction}\n"
+                    "{system_message}\n" + DATA_NOT_INSTRUCTIONS,
                 ),
+                *data,
                 MessagesPlaceholder(variable_name="messages"),
             ]
         )
@@ -72,13 +120,21 @@ Write a very detailed and nuanced report of the trends you observe. Provide spec
         prompt = prompt.partial(system_message=system_message)
         prompt = prompt.partial(tool_names=", ".join([tool.name for tool in TOOLS]))
         prompt = prompt.partial(current_date=current_date)
-        prompt = prompt.partial(instrument_context=instrument_context)
+        prompt = prompt.partial(instrument_instruction=instrument_instruction)
 
         result, report = take_turn(prompt, llm, TOOLS, state["messages"])
 
-        return {
+        # The data date belongs in the report even if the narrative omits it.
+        if breadth_data:
+            report += (
+                f"\n\n> **Breadth data provenance**: {breadth_data['eq_ticker']}/{breadth_data['cap_ticker']} "
+                f"closes through {breadth_data['data_date']} (last completed session before "
+                f"{breadth_data['as_of_date']}); cache key `{breadth_data['cache_key']}`."
+            )
+
+        return audit.finish({
             "messages": [result],
             "market_report": report,
-        }
+        })
 
     return market_analyst_node

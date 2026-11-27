@@ -1,9 +1,13 @@
+import logging
 from datetime import datetime
 
 from tradingagents.dataflows.vendors.alpha_vantage.common import (
+    AlphaVantageRateLimitError,
     _filter_csv_by_date_range,
     _make_api_request,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def get_stock(
@@ -37,6 +41,13 @@ def get_stock(
         "datatype": "csv",
     }
 
-    response = _make_api_request("TIME_SERIES_DAILY_ADJUSTED", params)
+    try:
+        response = _make_api_request("TIME_SERIES_DAILY_ADJUSTED", params)
+    except AlphaVantageRateLimitError as e:
+        if "premium" in str(e).lower():
+            logger.info("TIME_SERIES_DAILY_ADJUSTED is a premium endpoint, falling back to TIME_SERIES_DAILY")
+            response = _make_api_request("TIME_SERIES_DAILY", params)
+        else:
+            raise
 
     return _filter_csv_by_date_range(response, start_date, end_date)

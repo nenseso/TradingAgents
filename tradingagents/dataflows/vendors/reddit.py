@@ -1,33 +1,37 @@
 """Reddit search fetcher for ticker-specific discussion posts.
 
-Reads Reddit's public Atom/RSS search feed, searching all subreddits in one
-combined request. The JSON search endpoint is WAF-blocked (``HTTP 403``) for
-anonymous clients (#862), so RSS is the only path; it carries no score or comment
-counts. On a 429 we back off once, honouring ``Retry-After``.
+An enabled persistent Chrome browser reuses its saved login. Otherwise, uses
+Reddit's OAuth Data API when credentials are configured. Unconfigured clients
+try the public Atom/RSS feed, then the public HTML search page.
+On an RSS 429 we back off once, honouring ``Retry-After``.
 
 A fetch that fails is reported as ``<unavailable>``, never as "no posts found":
 the two are different claims, and passing a rate-limited fetch off as silence
 hands the sentiment analyst a signal that was never observed (#1295).
 
-No API key required. Returns formatted plaintext blocks ready for prompt
-injection and degrades gracefully — returns a placeholder string rather than
-raising, so callers never special-case missing data.
+Returns formatted plaintext blocks ready for prompt injection, including a
+placeholder when the source is unavailable.
 """
 
 from __future__ import annotations
 
 import html
 import http.client
+import json
 import logging
+import os
 import random
 import re
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
+
+import requests
 
 from tradingagents.dataflows.date_window import coverage_gap, in_window
 from tradingagents.dataflows.symbols import crypto_base
@@ -66,10 +70,10 @@ def _coverage_dates(posts) -> list:
 
 
 _RSS = "https://www.reddit.com/r/{sub}/search.rss?{qs}"
-# A descriptive, identified User-Agent (per Reddit's API etiquette). Reddit
-# blocks generic/anonymous tokens like bare "Mozilla/5.0" or "curl/…" but
-# serves this one on both endpoints; the RSS feed accepts it even when the
-# JSON search endpoint 403s, so no browser-spoofing is needed.
+_WEB_SEARCH = "https://www.reddit.com/r/{sub}/search/?{qs}"
+_TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
+_API_SEARCH = "https://oauth.reddit.com/r/{sub}/search"
+# Identify the application on anonymous requests.
 _UA = "tradingagents/0.2 (+https://github.com/TauricResearch/TradingAgents)"
 _ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
 
@@ -182,6 +186,82 @@ def _read_capped(resp) -> bytes:
     return data
 
 
+def _api_json(response: requests.Response) -> dict:
+    with response:
+        if not 200 <= response.status_code < 300:
+            raise requests.HTTPError(response=response)
+        body = bytearray()
+        for chunk in response.iter_content(65536):
+            if len(body) + len(chunk) > _MAX_FEED_BYTES:
+                raise ValueError("Reddit API response too large")
+            body.extend(chunk)
+        payload = json.loads(body)
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid Reddit API response")
+        return payload
+
+
+def _api_error(exc: Exception) -> str:
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
+
+
+def _oauth_headers(timeout: float, *, required: bool) -> dict[str, str] | None:
+    token = os.environ.get("REDDIT_ACCESS_TOKEN", "").strip()
+    client_id = os.environ.get("REDDIT_CLIENT_ID", "").strip()
+    secret = os.environ.get("REDDIT_CLIENT_SECRET", "").strip()
+    if not (token or client_id or secret) and not required:
+        return None
+    if not token and not (client_id and secret):
+        raise ValueError("configure REDDIT_ACCESS_TOKEN or both REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET")
+    user_agent = os.environ.get("REDDIT_USER_AGENT", "").strip()
+    if not user_agent:
+        raise ValueError("configure REDDIT_USER_AGENT for the approved Reddit app")
+    headers = {"User-Agent": user_agent}
+    if not token:
+        try:
+            payload = _api_json(requests.post(
+                _TOKEN_URL, auth=(client_id, secret), data={"grant_type": "client_credentials"},
+                headers=headers, timeout=timeout, allow_redirects=False, stream=True,
+            ))
+        except (requests.RequestException, ValueError) as exc:
+            raise ValueError(f"token request failed ({_api_error(exc)})") from exc
+        token = payload.get("access_token")
+        if not isinstance(token, str) or not token.strip():
+            raise ValueError("token request returned no access token")
+    return {**headers, "Authorization": f"Bearer {token}"}
+
+
+def _api_search(ticker: str, sub: str, headers: dict[str, str], timeout: float) -> list[dict]:
+    payload = _api_json(requests.get(
+        _API_SEARCH.format(sub=quote(sub, safe="")), headers=headers,
+        params={"q": ticker, "restrict_sr": "true", "sort": "new", "t": "week",
+                "limit": _FEED_PAGE, "raw_json": 1},
+        timeout=timeout, allow_redirects=False, stream=True,
+    ))
+    listing = payload.get("data")
+    if not isinstance(listing, dict) or not isinstance(listing.get("children"), list):
+        raise ValueError("Invalid Reddit search listing")
+    posts = []
+    for child in listing["children"][:_FEED_PAGE]:
+        item = child.get("data") if isinstance(child, dict) else None
+        if not isinstance(item, dict) or not isinstance(item.get("title"), str):
+            raise ValueError("Invalid Reddit post")
+        try:
+            created = float(item["created_utc"])
+            datetime.fromtimestamp(created, tz=UTC)
+        except (KeyError, TypeError, ValueError, OSError, OverflowError):
+            created = None
+        posts.append({
+            "title": item["title"],
+            "selftext": item["selftext"] if isinstance(item.get("selftext"), str) else "",
+            "created_utc": created,
+            "subreddit": sub,
+        })
+    return posts
+
+
 def _fetch_subreddit_rss(
     ticker: str,
     sub: str,
@@ -245,6 +325,104 @@ def _fetch_subreddit_rss(
     return posts
 
 
+class _SearchPage(HTMLParser):
+    """Extract post cards from server-rendered Reddit search HTML."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.posts = []
+        self.empty = False
+        self._stack = []
+        self._current = None
+        self._root = 0
+
+    def handle_starttag(self, tag, attributes):
+        attrs = dict(attributes)
+        classes = (attrs.get("class") or "").split()
+        test_id = attrs.get("data-testid")
+        if test_id == "no-search-results" or "search-noresults" in classes:
+            self.empty = True
+        is_post = (
+            tag == "shreddit-post"
+            or (tag == "search-telemetry-tracker" and test_id in {"search-sdui-post", "search-post"})
+            or "search-result-link" in classes
+        )
+        if is_post and self._current is None:
+            self._root = len(self._stack)
+            self._current = {
+                "title": attrs.get("post-title") or "",
+                "created_utc": _iso_to_timestamp(attrs.get("created-timestamp")),
+                "url": attrs.get("permalink") or "",
+                "title_parts": [], "fallback_title_parts": [], "body_parts": [],
+            }
+        field = None
+        if self._current is not None:
+            timestamp = attrs.get("datetime") or attrs.get("ts")
+            if tag in {"time", "faceplate-timeago"} and timestamp and self._current["created_utc"] is None:
+                self._current["created_utc"] = _iso_to_timestamp(timestamp)
+            if (tag == "a" and "/comments/" in (attrs.get("href") or "")
+                    and (not self._current["url"] or test_id in {"post-title", "post-title-text"} or "search-title" in classes)):
+                self._current["url"] = attrs["href"]
+            if test_id == "post-title":
+                field = "fallback_title_parts"
+            elif test_id == "post-title-text" or "search-title" in classes or attrs.get("slot") == "title":
+                field = "title_parts"
+            elif (test_id == "post-body" or attrs.get("slot") == "text-body"
+                  or attrs.get("property") == "schema:articleBody" or "search-result-body" in classes):
+                field = "body_parts"
+        if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
+            self._stack.append((tag, field))
+
+    def handle_data(self, data):
+        if self._current is None:
+            return
+        nodes = self._stack[self._root:]
+        if any(tag in {"script", "style"} for tag, _ in nodes):
+            return
+        for field in {field for _, field in nodes if field}:
+            self._current[field].append(data)
+
+    def handle_endtag(self, tag):
+        index = next((i for i in range(len(self._stack) - 1, -1, -1)
+                      if self._stack[i][0] == tag), None)
+        if index is None:
+            return
+        if self._current is not None and index < self._root:
+            raise ValueError("Reddit HTML post card is not closed")
+        if self._current is not None and index == self._root:
+            post = self._current
+            self._current = None
+            title = post["title"] or " ".join(post["title_parts"] or post["fallback_title_parts"])
+            url = urlsplit(urljoin("https://www.reddit.com", post["url"]))
+            match = re.match(r"^/r/([A-Za-z0-9_]+)/comments/[a-z0-9]+(?:/|$)", url.path)
+            if (url.scheme != "https" or url.netloc not in {"reddit.com", "www.reddit.com", "old.reddit.com"}
+                    or not match or not title.strip() or post["created_utc"] is None):
+                raise ValueError("Reddit HTML post metadata is incomplete")
+            self.posts.append({
+                "title": " ".join(title.split()),
+                "selftext": " ".join(" ".join(post["body_parts"]).split()),
+                "created_utc": post["created_utc"],
+                "subreddit": match[1],
+                "url": f"https://www.reddit.com{url.path}",
+            })
+        del self._stack[index:]
+
+
+def _fetch_subreddit_web(ticker: str, sub: str, limit: int, timeout: float) -> list[dict]:
+    """Read one public search page, raising on blocked or unrecognized HTML."""
+    url = _WEB_SEARCH.format(sub=quote(sub, safe="+"), qs=_search_qs(ticker, limit))
+    req = Request(url, headers={"User-Agent": _UA, "Accept": "text/html"})
+    with urlopen(req, timeout=timeout) as resp:
+        content = _read_capped(resp).decode("utf-8", errors="replace")
+    parser = _SearchPage()
+    parser.feed(content)
+    parser.close()
+    if parser._current is not None or (not parser.posts and not parser.empty):
+        raise ValueError("Reddit HTML has no recognizable search results (blocked or changed layout)")
+    # A repeated card can occur in both a preview and the result list.
+    return list({post["url"]: post for post in parser.posts}.values())[:limit]
+
+
 def fetch_reddit_posts(
     ticker: str,
     subreddits: Iterable[str] | None = None,
@@ -254,15 +432,16 @@ def fetch_reddit_posts(
     start_date: str | None = None,
     end_date: str | None = None,
     screen=None,
+    require_oauth: bool = False,
 ) -> str:
     """Fetch recent Reddit posts mentioning ``ticker`` across finance
     subreddits (by default ``subreddits_for(ticker)``) and return them as a
     formatted plaintext block.
 
-    All subreddits are searched in one combined feed (``r/a+b+c``): anonymous
-    RSS allows about one request per minute per IP, so a request per subreddit
-    spent a back-off on almost every run. Each entry names its subreddit, and
-    posts are grouped back by it.
+    OAuth searches each subreddit independently so a failed community does not
+    erase the others. Anonymous RSS uses one combined feed to limit requests,
+    falling back to one public HTML search page when the feed fails.
+    Set ``require_oauth`` to verify the official API without a public RSS request.
 
     When ``start_date``/``end_date`` (yyyy-mm-dd) are given, posts are trimmed to
     that window so a historical run does not leak current discussion into a
@@ -277,25 +456,77 @@ def fetch_reddit_posts(
     # ("BTC") so the query actually matches discussion instead of near-nothing.
     ticker = crypto_base(ticker) or ticker
     label = ", ".join(f"r/{s}" for s in subreddits)
-    fetched = _fetch_subreddit_rss(ticker, "+".join(subreddits), _FEED_PAGE, timeout)
-    if fetched is None:
-        return f"<Reddit unavailable: fetch failed ({label}); this is not an absence of discussion>"
+    use_browser = not require_oauth and os.getenv("TRADINGAGENTS_REDDIT_BROWSER_ENABLED", "").lower() in {"true", "1", "yes"}
+    try:
+        headers = None if use_browser else _oauth_headers(timeout, required=require_oauth)
+    except ValueError as exc:
+        return f"<Reddit unavailable: official Data API (OAuth), {exc}>"
+    unavailable = {}
+    source = ""
+    web_results = False
+    failure_source = "Reddit Data API"
+    if use_browser:
+        try:
+            from tradingagents.dataflows.vendors.reddit_browser import fetch_browser_posts
+
+            fetched, unavailable = fetch_browser_posts(
+                ticker, subreddits, limit_per_sub, timeout, start_date, end_date,
+            )
+        except ImportError:
+            return '<Reddit unavailable: install browser support with pip install ".[reddit-browser]">'
+        except (OSError, ValueError) as exc:
+            return f"<Reddit unavailable: persistent Chrome browser, {exc}>"
+        source = "Reddit source: persistent Chrome browser (saved session); one page per subreddit, coverage may be incomplete."
+        failure_source = "Reddit browser"
+        web_results = True
+    elif headers is None:
+        fetched = _fetch_subreddit_rss(ticker, "+".join(subreddits), _FEED_PAGE, timeout)
+        if fetched is None:
+            try:
+                fetched = _fetch_subreddit_web(ticker, "+".join(subreddits), _FEED_PAGE, timeout)
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                error = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+                logger.warning("Reddit public HTML fetch failed: %s", error)
+                return (f"<Reddit unavailable: public RSS fetch failed; public HTML search {error} "
+                        f"({label}); this is not an absence of discussion>")
+            source = "Reddit source: public HTML search; one page of results, coverage may be incomplete."
+            web_results = True
+    else:
+        source = "Reddit source: official Data API (OAuth)."
+        fetched = []
+        stop_error = None
+        for sub in subreddits:
+            if stop_error:
+                unavailable[sub.lower()] = f"request skipped after {stop_error}"
+                continue
+            try:
+                fetched.extend(_api_search(ticker, sub, headers, timeout))
+            except (requests.RequestException, ValueError) as exc:
+                error = _api_error(exc)
+                unavailable[sub.lower()] = error
+                if error in {"HTTP 401", "HTTP 429"}:
+                    stop_error = error
 
     window = bool(start_date and end_date)
     posts = _within_window(fetched, start_date, end_date)
     if not posts:
         gap = window and coverage_gap(
-            _coverage_dates(fetched), start_date, end_date,
+            [_posted_at(p) for p in fetched] if web_results and fetched else _coverage_dates(fetched),
+            start_date, end_date,
             "Reddit search", f"discussion of {ticker.upper()}",
         )
-        period = f"within {start_date}..{end_date}" if window else "in the past 7 days"
-        return gap or f"<no Reddit posts found mentioning {ticker.upper()} across {label} {period}>"
+        if gap or not unavailable:
+            period = f"within {start_date}..{end_date}" if window else "in the past 7 days"
+            message = gap or f"<no Reddit posts found mentioning {ticker.upper()} across {label} {period}>"
+            failures = [f"r/{sub}: <unavailable: {failure_source} {unavailable[sub.lower()]}>"
+                        for sub in subreddits if sub.lower() in unavailable]
+            return "\n\n".join(part for part in [source, message, *failures] if part)
 
     def sub_of(p):
         return p.get("subreddit") or (subreddits[0] if len(subreddits) == 1 else "unknown")
 
     note, screened_out = "", set()
-    if screen:
+    if screen and posts:
         keep, note = screen([f"{p.get('title') or ''}\n{p.get('selftext') or ''}"[:_SCREEN_CHARS]
                              for p in posts])
         screened_out = {sub_of(p).lower() for p, kept in zip(posts, keep, strict=True) if not kept}
@@ -308,15 +539,18 @@ def fetch_reddit_posts(
     for p in posts:
         by_sub.setdefault(sub_of(p).lower(), (sub_of(p), []))[1].append(p)
 
-    page_full = len(fetched) >= _FEED_PAGE
-    blocks = []
+    page_full = headers is None and (len(fetched) >= _FEED_PAGE or (web_results and bool(fetched)))
+    page_size = len(fetched) if web_results else _FEED_PAGE
+    blocks = [source] if source else []
     for sub, sub_posts in by_sub.values():
         if not sub_posts:
-            if sub.lower() in screened_out:
+            if sub.lower() in unavailable:
+                blocks.append(f"r/{sub}: <unavailable: {failure_source} {unavailable[sub.lower()]}>")
+            elif sub.lower() in screened_out:
                 blocks.append(f"r/{sub}: <no posts about {ticker.upper()} after screening>")
             else:
                 blocks.append(
-                    f"r/{sub}: <not among the newest {_FEED_PAGE} matches across {label}>"
+                    f"r/{sub}: <not among the newest {page_size} matches across {label}>"
                     if page_full else f"r/{sub}: <no posts found mentioning {ticker.upper()}>"
                 )
             continue
@@ -332,6 +566,7 @@ def fetch_reddit_posts(
             lines.append(
                 f"  [{created_str}] {title}"
                 + (f"\n    body excerpt: {selftext}" if selftext else "")
+                + (f"\n    link: {p['url']}" if p.get("url") else "")
             )
         blocks.append("\n".join(lines))
     return "\n\n".join(([note] if note else []) + blocks)

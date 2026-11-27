@@ -28,6 +28,7 @@ RATINGS_5_TIER: tuple[str, ...] = (
 # silently degrading to Hold. Callers that map the signal onto the 5-tier enum
 # (e.g. ``PortfolioRating(signal)``) should guard with ``is_review`` first.
 RATING_REVIEW = "REVIEW"
+PARSE_ERROR = "PARSE_ERROR"
 
 _RATING_SET = {r.lower() for r in RATINGS_5_TIER}
 
@@ -103,15 +104,40 @@ def parse_rating(text: str, default: str = RATING_REVIEW) -> str:
     return rating if rating is not None else default
 
 
+def align_rating_to_position(
+    rating: str,
+    current_quantity: float | int | None,
+    allow_short: bool,
+) -> str:
+    """A bearish rating needs something to reduce or a way to short.
+
+    With no position and shorting disabled, Underweight/Sell cannot be executed; the
+    honest expression of that view is Hold (stay in cash), so the published rating
+    does not claim an action the account cannot take. An unknown position (``None``,
+    no portfolio supplied) is not a zero position: the rating is returned unchanged.
+    """
+    if allow_short or current_quantity is None or rating not in ("Underweight", "Sell"):
+        return rating
+    try:
+        quantity = float(current_quantity)
+    except (TypeError, ValueError):
+        return rating
+    return "Hold" if quantity <= 0 else rating
+
+
 def run_rating(final_state: dict) -> str:
     """A finished run's rating: the Portfolio Manager's own, else read from its decision.
 
     The fallback serves a state without ``final_rating``, such as a run an older
     version completed and a checkpoint hands back unchanged.
     """
-    return final_state.get("final_rating") or parse_rating(final_state.get("final_trade_decision", ""))
+    if final_state.get("decision_error") or final_state.get("final_parse_error"):
+        return PARSE_ERROR
+    structured = final_state.get("final_decision") or {}
+    return structured.get("rating") or final_state.get("final_rating") or PARSE_ERROR
+
 
 
 def is_review(signal: str) -> bool:
     """Whether a signal is the non-tradeable REVIEW sentinel (#1170)."""
-    return signal == RATING_REVIEW
+    return signal in {RATING_REVIEW, PARSE_ERROR}

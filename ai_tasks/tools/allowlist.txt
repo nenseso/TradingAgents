@@ -1,0 +1,39 @@
+# Allowlist for ai_tasks/tools/scan_hardcoded.py
+#
+# One entry per line:
+#   <relative/path.py>::<RULE>::<literal>   # justification (required)
+#
+# Only structural cases belong here: data-source routing by ETF symbol,
+# share-class aliases, parsing sentinels, exchange holiday rules, static
+# sector classification. Never allowlist a financial value, an event date,
+# a source claim, a price or a threshold.
+#
+# Example (remove the leading '#' to activate):
+# tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::QQQ   # selects the Invesco holdings file for QQQ
+
+# --- Exchange holiday rules (rule-based calendar, not event data) -----------
+tradingagents/dataflows/event_calendar.py::DATE_LITERAL::2026-11-26   # US Thanksgiving: fixed fourth-Thursday rule used only when exchange_calendars is unavailable
+tradingagents/dataflows/event_calendar.py::DATE_LITERAL::2026-12-25   # US Christmas Day: fixed-date exchange holiday in the offline session counter
+tradingagents/dataflows/event_calendar.py::DATE_LITERAL::2027-01-01   # US New Year's Day: fixed-date exchange holiday in the offline session counter
+tradingagents/dataflows/event_calendar.py::DATE_LITERAL::2027-01-18   # US MLK Day: third-Monday-of-January exchange holiday in the offline session counter
+tradingagents/dataflows/event_calendar.py::DATE_LITERAL::2027-02-15   # US Presidents' Day: third-Monday-of-February exchange holiday in the offline session counter
+
+# --- ETF benchmark routing (symbol selects which benchmark family) ---------
+tradingagents/dataflows/market_breadth.py::TICKER_BRANCH::QQQ   # QQQ breadth is measured by its equal-weight counterpart QQEW, not by QQQ itself
+tradingagents/dataflows/market_breadth.py::TICKER_BRANCH::SPY   # SPY breadth is measured by its equal-weight counterpart RSP, not by SPY itself
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::QQQ   # selects QQQ holdings/source and cross-checks it against SPY
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::SPY   # selects SPY holdings/source and cross-checks it against QQQ
+
+# --- Share-class aliases and parsing sentinels ------------------------------
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::GOOG   # GOOG and GOOGL are the same Alphabet share classes; merge to one holding
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::GOOGL   # GOOG and GOOGL are the same Alphabet share classes; merge to one holding
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::BRK.A   # BRK.A and BRK.B are the same Berkshire share classes; merge to one holding
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::BRK.B   # BRK.A and BRK.B are the same Berkshire share classes; merge to one holding
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::NAN   # parser sentinel: vendor holdings feed emits "NAN" for an absent ticker
+tradingagents/dataflows/vendors/etf.py::TICKER_BRANCH::NONE   # parser sentinel: vendor holdings feed emits "NONE" for an absent ticker
+
+# --- Vendor coverage limitation (structural routing) ------------------------
+tradingagents/dataflows/news_coverage.py::TICKER_BRANCH::CXMT   # Alpha Vantage has no news for these entities, so that vendor is skipped and yfinance is used
+
+# --- Static sector classification (labels, no market values) ----------------
+tradingagents/dataflows/portfolio_valuation.py::BUILTIN_DATA::_BUILTIN_CLASSIFICATIONS   # static industry label map for concentration grouping; contains no prices or financial figures

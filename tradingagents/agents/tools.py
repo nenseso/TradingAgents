@@ -4,6 +4,7 @@ Each dated tool takes the run's ``trade_date`` from graph state (``InjectedState
 and never serves data past it, whatever date the model asks for.
 """
 
+from datetime import datetime
 from typing import Annotated, Literal
 
 from langchain_core.tools import tool
@@ -11,8 +12,21 @@ from langgraph.prebuilt import InjectedState
 
 from tradingagents.dataflows.date_window import as_of, as_of_window
 from tradingagents.dataflows.errors import NoMarketDataError, VendorUnavailableError
+from tradingagents.dataflows.reconciliation import MetricObservation
+from tradingagents.dataflows.reference_price import get_reference_price
 from tradingagents.dataflows.router import no_data_available, route_to_vendor, vendor_unavailable
 from tradingagents.dataflows.vendors.yahoo.snapshot import build_verified_market_snapshot
+
+
+def _last_known_session(symbol: str, trade_date: str, run_now_utc: str = "") -> str:
+    """The run's last completed bar, the one the verified snapshot ends on: a running
+    session's bar, and in a point-in-time run the analysis day's own bar, were not
+    known at analysis time. An empty ``trade_date`` (a direct call) passes through."""
+    if not trade_date:
+        return trade_date
+    options = {"now_utc": datetime.fromisoformat(run_now_utc)} if run_now_utc else {}
+    reference = get_reference_price(symbol, trade_date, **options)
+    return reference.price_date or reference.expected_session
 
 
 @tool
@@ -21,6 +35,7 @@ def get_stock_data(
     start_date: Annotated[str, "Start date in yyyy-mm-dd format"],
     end_date: Annotated[str, "End date in yyyy-mm-dd format"],
     trade_date: Annotated[str, InjectedState("trade_date")] = "",
+    run_now_utc: Annotated[str, InjectedState("run_now_utc")] = "",
 ) -> str:
     """
     Retrieve stock price data (OHLCV) for the instrument under analysis.
@@ -32,7 +47,7 @@ def get_stock_data(
         str: A formatted dataframe containing the price data for the instrument over the date range.
     """
     try:
-        start_date, end_date = as_of_window(start_date, end_date, trade_date)
+        start_date, end_date = as_of_window(start_date, end_date, _last_known_session(symbol, trade_date, run_now_utc))
     except ValueError as e:
         return str(e)
     return route_to_vendor("get_stock_data", symbol, start_date, end_date)
@@ -45,6 +60,7 @@ def get_indicators(
     curr_date: Annotated[str, "The current trading date you are trading on, YYYY-mm-dd"],
     look_back_days: Annotated[int, "how many days to look back"] = 30,
     trade_date: Annotated[str, InjectedState("trade_date")] = "",
+    run_now_utc: Annotated[str, InjectedState("run_now_utc")] = "",
 ) -> str:
     """
     Retrieve a single technical indicator for the instrument under analysis.
@@ -58,7 +74,7 @@ def get_indicators(
     """
     # LLMs sometimes pass multiple indicators as a comma-separated string;
     # split and process each individually.
-    curr_date = as_of(curr_date, trade_date)
+    curr_date = as_of(curr_date, _last_known_session(symbol, trade_date, run_now_utc))
     indicators = [i.strip().lower() for i in indicator.split(",") if i.strip()]
     results = []
     for ind in indicators:
@@ -77,6 +93,7 @@ def get_verified_market_snapshot(
         int, "number of recent trading rows to include for sanity-checking"
     ] = 30,
     trade_date: Annotated[str, InjectedState("trade_date")] = "",
+    run_now_utc: Annotated[str, InjectedState("run_now_utc")] = "",
 ) -> str:
     """Deterministic verification snapshot for exact market-data claims.
 
@@ -87,7 +104,8 @@ def get_verified_market_snapshot(
     """
     # An exception out of a tool would end the run.
     try:
-        return build_verified_market_snapshot(symbol, as_of(curr_date, trade_date), look_back_days)
+        options = {"now_utc": datetime.fromisoformat(run_now_utc)} if run_now_utc else {}
+        return build_verified_market_snapshot(symbol, as_of(curr_date, trade_date), look_back_days, **options)
     except VendorUnavailableError as exc:
         return vendor_unavailable("get_verified_market_snapshot", exc)
     except NoMarketDataError as exc:
@@ -109,6 +127,30 @@ def get_fundamentals(
         str: A formatted report containing comprehensive fundamental data
     """
     return route_to_vendor("get_fundamentals", ticker, as_of(curr_date, trade_date))
+
+
+@tool
+def etf_fundamentals(
+    ticker: Annotated[str, InjectedState("company_of_interest")],
+    curr_date: Annotated[str, "current date you are trading at, yyyy-mm-dd"],
+    trade_date: Annotated[str, InjectedState("trade_date")] = "",
+) -> str:
+    """
+    Retrieve comprehensive ETF fundamental data including top 10 holdings with weights,
+    holding-weighted trailing P/E and forward P/E, 10-year valuation historical percentiles,
+    weighted earnings growth rate, Equity Risk Premium (ERP vs FRED 10y Treasury yield DGS10),
+    expense ratio, and sector distribution.
+    Uses SEC N-PORT filings for point-in-time mode, or yfinance funds_data for real-time mode.
+    """
+    from tradingagents.dataflows.vendors.etf import (
+        get_etf_fundamentals as fetch_etf,
+        render_etf_fundamentals,
+    )
+    try:
+        data = fetch_etf(ticker, as_of(curr_date, trade_date))
+        return render_etf_fundamentals(data)
+    except Exception as exc:
+        return f"ETF fundamentals unavailable for {ticker}: {exc}"
 
 
 @tool
@@ -166,6 +208,18 @@ def get_income_statement(
         str: A formatted report containing income statement data
     """
     return route_to_vendor("get_income_statement", ticker, freq, as_of(curr_date, trade_date))
+
+
+@tool
+def get_latest_earnings_release(
+    ticker: Annotated[str, InjectedState("company_of_interest")],
+    curr_date: Annotated[str, "current date you are trading at, yyyy-mm-dd"],
+    trade_date: Annotated[str, InjectedState("trade_date")] = "",
+) -> str:
+    """Retrieve the latest SEC 8-K earnings release available by the analysis date."""
+    return route_to_vendor(
+        "get_latest_earnings_release", ticker, as_of(curr_date, trade_date)
+    )
 
 
 @tool
@@ -268,8 +322,8 @@ def get_macro_indicators(
 def get_prediction_markets(
     topic: Annotated[
         str,
-        "Event topic/keyword, e.g. 'Fed rate cut', 'recession 2026', "
-        "'US election', or a sector/company event.",
+        "One short event topic per call, e.g. 'recession 2026' in one call and "
+        "'Fed rate cut 2026' in another; do not bundle several events into one query.",
     ],
     limit: Annotated[int | None, "Max markets to return; omit for a default of 6"] = None,
     trade_date: Annotated[str, InjectedState("trade_date")] = "",
@@ -289,3 +343,62 @@ def get_prediction_markets(
         str: A formatted markdown report of matching prediction markets
     """
     return route_to_vendor("get_prediction_markets", topic, limit, trade_date or None)
+
+
+@tool
+def reconcile_fundamental_metrics(
+    left: MetricObservation | None = None,
+    right: MetricObservation | None = None,
+    adjustments: list[float] | None = None,
+    material: bool = True,
+    trade_date: Annotated[str, InjectedState("trade_date")] = "",
+) -> str:
+    """Compare two metric observations (name, value, source, period_type,
+    definition, published_at, unit) as of the run. Optional adjustments are
+    sourced components added to left to reach right, all in the same unit.
+    """
+    import json
+
+    from pydantic import ValidationError
+
+    from tradingagents.dataflows.config import get_config
+    from tradingagents.dataflows.reconciliation import compare_as_of
+    if not get_config().get("metric_reconciliation_enabled", True):
+        return "Metric reconciliation disabled."
+    if left is None or right is None:
+        return "Provide both metric observations with publication dates."
+    try:
+        return json.dumps(
+            compare_as_of(
+                left.model_dump(mode="json") if isinstance(left, MetricObservation) else left,
+                right.model_dump(mode="json") if isinstance(right, MetricObservation) else right,
+                trade_date, adjustments, material
+            ), ensure_ascii=False
+        )
+    except (ValueError, ValidationError) as exc:
+        return f"Metric comparison invalid: {exc}"
+
+
+@tool
+def get_news_coverage(
+    ticker: Annotated[str, InjectedState("company_of_interest")],
+    trade_date: Annotated[str, InjectedState("trade_date")],
+    related_entities: list[str] | None = None,
+) -> str:
+    """Scan recent and major-event news as of the run date. Supply 3–6 relevant
+    competitor/customer/supplier ticker symbols derived from supplied company
+    evidence, or leave empty to use the configured entity mapping.
+    """
+    from tradingagents.dataflows.news_coverage import get_news_coverage as coverage
+    return coverage(ticker, trade_date, related_entities)
+
+
+@tool
+def get_event_calendar(
+    ticker: Annotated[str, InjectedState("company_of_interest")],
+    trade_date: Annotated[str, InjectedState("trade_date")],
+    related_entities: list[str] | None = None,
+) -> str:
+    """Return upcoming earnings, FOMC, CPI, employment and configured peer/customer events."""
+    from tradingagents.dataflows.event_calendar import get_event_calendar as calendar
+    return calendar(ticker, trade_date, related_entities)

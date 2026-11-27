@@ -1,6 +1,9 @@
 
+from datetime import date, timedelta
+
 from tradingagents.dataflows.config import get_config
-from tradingagents.dataflows.date_window import withhold_undisclosed_trades
+from tradingagents.dataflows.date_window import get_current_date, withhold_undisclosed_trades
+from tradingagents.dataflows.reconciliation import filter_insider_records
 from tradingagents.dataflows.vendors.alpha_vantage.common import (
     _make_api_request,
     format_datetime_for_api,
@@ -86,4 +89,20 @@ def get_insider_transactions(symbol: str, as_of_date: str | None = None) -> dict
     withheld = withhold_undisclosed_trades(as_of_date, symbol)
     if withheld:
         return withheld
-    return _make_api_request("INSIDER_TRANSACTIONS", {"symbol": symbol})
+    import json
+
+    raw = _make_api_request("INSIDER_TRANSACTIONS", {"symbol": symbol})
+    try:
+        payload = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    except (TypeError, ValueError):
+        return raw
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        return raw
+    as_of = as_of_date or get_current_date()
+    records, payload["removed_future_or_invalid"] = filter_insider_records(payload["data"], as_of)
+    # The endpoint returns every trade on file, back to 2003: over 5,000 rows and
+    # 1M characters for a large cap, more than a model call takes. Keep a year.
+    start = (date.fromisoformat(as_of) - timedelta(days=365)).isoformat()
+    payload["data"] = [r for r in records if str(r.get("transaction_date"))[:10] >= start]
+    payload["omitted_before_" + start] = len(records) - len(payload["data"])
+    return json.dumps(payload) if isinstance(raw, str) else payload

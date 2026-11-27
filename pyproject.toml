@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=42.0",
+    "exchange-calendars>=4.5",
     "langchain-core>=1.6.5",
     "langchain-anthropic>=1.7.4",
     "langchain-google-genai>=4.4.0",
@@ -21,16 +22,20 @@ dependencies = [
     "pandas>=3.0.6",
     "python-dotenv>=1.0.0",
     "pytz>=2025.2",
+    "pypdf>=5.0",
     "questionary>=2.1.0",
     "requests>=2.32.4",
     "rich>=14.0.0",
     "typer>=0.21.0",
     "stockstats>=0.6.5",
     "typing-extensions>=4.14.0",
-    "yfinance>=1.7.0",
+    "yfinance>=1.8.0",
 ]
 
 [project.optional-dependencies]
+reddit-browser = [
+    "playwright>=1.49",
+]
 dev = [
     "ruff>=0.16",
     "pytest>=8.0",

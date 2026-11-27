@@ -155,7 +155,7 @@ def test_run_settings_name_the_version_of_the_running_code():
     ("Add on weakness.", "REVIEW"),           # no readable rating is said, not left out
 ])
 def test_the_report_header_names_the_rating(tmp_path, decision, rating):
-    state = dict(_state(), final_trade_decision=decision)
+    state = dict(_state(), final_trade_decision=decision, final_rating=rating)
 
     header = write_report_tree(state, "NVDA", tmp_path, settings=SETTINGS).read_text().split("## ")[0]
 

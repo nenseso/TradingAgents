@@ -117,3 +117,33 @@ def test_a_tier_s_thinking_setting_survives_a_main_provider_that_has_none(monkey
                                     checkpoint=None)
     assert (cfg["openai_reasoning_effort"], cfg["anthropic_effort"], cfg["google_thinking_level"]) == \
         ("high", "low", "high")
+
+
+@pytest.mark.unit
+def test_cli_flags_override_env_and_selections(monkeypatch):
+    """CLI flags must take absolute precedence over environment variables and selections."""
+    monkeypatch.setenv("TRADINGAGENTS_MAX_DEBATE_ROUNDS", "5")
+    monkeypatch.setenv("TRADINGAGENTS_MAX_RISK_ROUNDS", "5")
+
+    cfg = cli_run._build_run_config(
+        {**SELECTIONS, "research_depth": 5},
+        checkpoint=None,
+        flags={"debate_rounds": 1, "risk_rounds": 2},
+    )
+    assert cfg["max_debate_rounds"] == 1
+    assert cfg["max_risk_discuss_rounds"] == 2
+
+
+@pytest.mark.unit
+def test_cli_research_depth_flag_overrides_env(monkeypatch):
+    """CLI --research-depth must override environment variables and selections."""
+    monkeypatch.setenv("TRADINGAGENTS_MAX_DEBATE_ROUNDS", "5")
+    monkeypatch.setenv("TRADINGAGENTS_MAX_RISK_ROUNDS", "5")
+
+    cfg = cli_run._build_run_config(
+        {**SELECTIONS, "research_depth": 5},
+        checkpoint=None,
+        flags={"research_depth": 1},
+    )
+    assert cfg["max_debate_rounds"] == 1
+    assert cfg["max_risk_discuss_rounds"] == 2

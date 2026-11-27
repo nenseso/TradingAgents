@@ -42,7 +42,9 @@ def raise_for_empty(symbol: str, canonical: str, what: str) -> None:
 
 # yfinance answers some failed requests with an empty result, which would read as
 # "no data" for a symbol nobody checked; raised, the failure is reported as one.
-yf.config.debug.hide_exceptions = False
+if hasattr(yf, "config") and hasattr(yf.config, "debug"):
+    yf.config.debug.hide_exceptions = False
+
 
 
 def _answered_empty(exc: Exception) -> bool:

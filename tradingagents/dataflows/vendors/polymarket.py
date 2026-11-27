@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 
 import requests
 
+from tradingagents.dataflows.config import get_config
 from tradingagents.dataflows.date_window import is_historical
 
 logger = logging.getLogger(__name__)
@@ -59,7 +60,10 @@ def _is_forward_looking(market: dict, now: datetime) -> bool:
     end_date = market.get("endDate")
     if end_date:
         try:
-            if datetime.fromisoformat(end_date.replace("Z", "+00:00")) < now:
+            parsed = datetime.fromisoformat(end_date.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            if parsed < now:
                 return False
         except ValueError:
             pass
@@ -140,13 +144,18 @@ def get_prediction_markets(topic: str, limit: int | None = None, as_of_date: str
             f"events; a specific equity may have none."
         )
 
-    lines = []
+    cfg = get_config()
+    threshold = float(cfg.get("prediction_market_min_volume", 10000))
+    enabled = cfg.get("prediction_market_liquidity_filter_enabled", True)
+    lines = ["| Market | Outcome/probability | Volume (USD) | Use | Resolves |", "|---|---|---:|---|---|"]
     for m in candidates[:limit]:
         prices = _parse_json_list(m.get("outcomePrices"))
         outcomes = _parse_json_list(m.get("outcomes"))
         try:
             prob = float(prices[0])
-        except (ValueError, IndexError):
+        except (ValueError, IndexError, TypeError):
+            continue
+        if not math.isfinite(prob) or not 0 <= prob <= 1:
             continue
         label = outcomes[0] if outcomes else "Yes"
         volume = m.get("volumeNum") or 0
@@ -157,9 +166,14 @@ def get_prediction_markets(topic: str, limit: int | None = None, as_of_date: str
             if isinstance(wk, (int, float)) and wk
             else ""
         )
-        lines.append(
-            f"- **{m.get('question')}** — {label} {_odds(prob)} "
-            f"(${volume:,.0f} volume, resolves {end_date}{wk_str})"
-        )
+        try:
+            volume = max(0, float(volume))
+            if not math.isfinite(volume):
+                volume = 0
+        except (ValueError, TypeError):
+            volume = 0
+        use = "REFERENCE ONLY / 仅参考; cannot enter conclusions" if enabled and volume < threshold else "eligible as supporting evidence"
+        lines.append(f"| {str(m.get('question', '')).replace('|', '/')} | {label} {_odds(prob)} | "
+                     f"${volume:,.0f} volume | {use} | resolves {end_date}{wk_str} |")
 
     return header + "\n".join(lines) + "\n"

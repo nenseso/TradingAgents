@@ -2,6 +2,7 @@
 __pycache__/
 *.py[codz]
 *$py.class
+.deps/
 
 # C extensions
 *.so
@@ -149,6 +150,8 @@ activemq-data/
 
 # Environments
 .env
+.env*
+!.env.example
 .envrc
 .venv
 env/
@@ -221,3 +224,19 @@ __marimo__/
 # Enterprise env file (secrets) and generated run reports
 .env.enterprise
 reports/
+/N/
+/runs/
+/results/
+advice_log.csv
+backtest.py
+plans/
+position-advisor/
+
+# Personal analysis summary tables and local AI task docs
+analysis_summary_table.*
+/ai_tasks/*
+!/ai_tasks/tools/
+/ai_tasks/tools/*
+!/ai_tasks/tools/allowlist.txt
+!/ai_tasks/tools/allowlist_strict.txt
+!/ai_tasks/tools/scan_hardcoded.py

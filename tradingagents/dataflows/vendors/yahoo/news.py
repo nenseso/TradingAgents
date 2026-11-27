@@ -1,6 +1,7 @@
 """yfinance-based news data fetching functions."""
 
 import contextlib
+import logging
 from datetime import UTC, datetime
 
 import yfinance as yf
@@ -11,6 +12,8 @@ from tradingagents.dataflows.date_window import coverage_gap, in_window
 from tradingagents.dataflows.errors import VendorUnavailableError
 from tradingagents.dataflows.symbols import normalize_symbol
 from tradingagents.dataflows.vendors.yahoo.common import yf_retry
+
+logger = logging.getLogger(__name__)
 
 
 def _extract_article_data(article: dict) -> dict:
@@ -55,29 +58,45 @@ def _extract_article_data(article: dict) -> dict:
 
 
 def _search_news(canonical: str, limit: int) -> tuple[list, bool]:
-    """Yahoo search's articles tagged with ``canonical``, and whether it knows the symbol.
+    """Search articles tagged with the symbol or source-verified equity classes of its issuer.
 
-    Search answers when the quote feed is empty, but its articles are a
-    relevance-picked sample, and some are tagged loosely; only those tagged with
-    the symbol are about it.
+    Results are relevance-picked samples. Tags must match the requested symbol
+    or an equity whose issuer name is verified in Yahoo quotes.
     """
-    search = yf_retry(lambda: yf.Search(canonical, news_count=limit))
-    if search is None:  # Yahoo answered "not found": its search is down
+    def fetch():
+        search = yf.Search(canonical, news_count=limit)
+        return search.news or [], search.quotes or []
+
+    result = yf_retry(fetch)
+    if result is None:  # Yahoo answered "not found": its search is down
         return [], False
+    news, quotes = result
     tagged = [
-        a for a in (search.news or [])
+        a for a in news
         if canonical in (t.upper() for t in a.get("relatedTickers") or [])
     ]
-    knows = any((q.get("symbol") or "").upper() == canonical for q in search.quotes or [])
-    return tagged, knows or bool(search.news)
+    quote = next((q for q in quotes if (q.get("symbol") or "").upper() == canonical), None)
+    if news and not tagged and quote and quote.get("quoteType") == "EQUITY" and quote.get("longname"):
+        issuer_name = quote["longname"]
+        issuer_quotes = yf_retry(lambda: yf.Search(issuer_name, news_count=0).quotes) or []
+        symbols = {
+            q["symbol"].upper() for q in issuer_quotes
+            if q.get("symbol") and q.get("quoteType") == "EQUITY" and q.get("longname") == issuer_name
+        }
+        tagged = [a for a in news if symbols.intersection(t.upper() for t in a.get("relatedTickers") or [])]
+    return tagged, quote is not None or bool(news)
 
 
 def _format_articles(articles: list[dict]) -> str:
     out = ""
     for data in articles:
         out += f"### {data['title']} (source: {data['publisher']})\n"
+        if data.get("pub_date"):
+            out += f"Published: {data['pub_date'].date().isoformat()}\n"
         if data["summary"]:
             out += f"{data['summary']}\n"
+        else:
+            out += "Content: headline only / 仅标题\n"
         if data["link"]:
             out += f"Link: {data['link']}\n"
         out += "\n"
@@ -91,7 +110,7 @@ def get_news_yfinance(
 ) -> str:
     """News about ``ticker`` published in the window, from Yahoo Finance.
 
-    The symbol's quote feed comes first. When it is empty, Yahoo search serves
+    The symbol's quote feed comes first. When it is empty or fails, Yahoo search serves
     the articles tagged with the symbol; when it has none, or neither answers,
     Yahoo news is unavailable, which is not an absence of news, and a configured
     next vendor is tried. Search results are a sample, so finding none in the
@@ -104,7 +123,11 @@ def get_news_yfinance(
     canonical = normalize_symbol(ticker)
     resolved = "" if canonical == ticker else f" (resolved to {canonical})"
     subject = f"news for {ticker}{resolved}"
-    feed = yf_retry(lambda: yf.Ticker(canonical).get_news(count=article_limit)) or []
+    try:
+        feed = yf_retry(lambda: yf.Ticker(canonical).get_news(count=article_limit)) or []
+    except VendorUnavailableError as exc:
+        logger.warning("Yahoo quote news unavailable for %s, trying Yahoo search (%s)", canonical, exc)
+        feed = []
     articles = [_extract_article_data(a) for a in feed]
     if not feed:
         found, answered = _search_news(canonical, article_limit)
@@ -121,7 +144,8 @@ def get_news_yfinance(
     # Keep only articles within the requested window (look-ahead safe).
     in_range = [a for a in articles if in_window(a["pub_date"], start_dt, end_dt)]
     if in_range:
-        return f"## {ticker}{resolved} News, from {start_date} to {end_date}:\n\n{_format_articles(in_range)}"
+        source = "Source: Yahoo Finance Search, company-tagged sample with incomplete coverage.\n\n" if not feed else ""
+        return f"## {ticker}{resolved} News, from {start_date} to {end_date}:\n\n{source}{_format_articles(in_range)}"
 
     if not feed:
         return (f"<Yahoo Finance news unavailable for {start_date}..{end_date}: Yahoo search "

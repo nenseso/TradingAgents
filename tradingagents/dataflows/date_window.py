@@ -123,7 +123,7 @@ def withhold_live_profile(as_of_date: str | None, label: str) -> str | None:
     """
     if not is_historical(as_of_date):
         return None
-    return (
+    base = (
         f"# Company Fundamentals for {label}\n"
         f"# Point-in-time as of: {as_of_date}\n\n"
         f"Profile fundamentals are withheld for this date. This vendor serves "
@@ -135,6 +135,16 @@ def withhold_live_profile(as_of_date: str | None, label: str) -> str | None:
         f"analysis. Statements filed by {as_of_date} are served as filed where "
         f"the filing date is known (SEC EDGAR, for US filers)."
     )
+    try:
+        from tradingagents.dataflows.vendors.yahoo.fundamentals import (
+            compute_point_in_time_valuation_block,
+        )
+        pit = compute_point_in_time_valuation_block(label, as_of_date)
+        if pit:
+            return base + "\n\n" + pit
+    except Exception:
+        pass
+    return base
 
 
 def withhold_undisclosed_trades(as_of_date: str | None, label: str) -> str | None:
