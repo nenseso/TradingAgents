@@ -1006,3 +1006,31 @@ its exact schema twice produces `PARSE_ERROR`; it cannot produce a free-text Hol
 write a normal memory entry, or create an executable order. The same typed target
 and final order are copied into `runs/track_record.jsonl`. Existing checkpoints
 are isolated by a strict target schema version and must be rerun.
+
+### Standalone News Collector (`scripts/collect_news.py`)
+
+`scripts/collect_news.py` pre-collects dated news from Google News RSS, Yahoo
+Finance RSS, Federal Reserve Monetary Policy releases, and SEC 8-K filings into
+the version-3 cache format (`<TRADINGAGENTS_CACHE_DIR>/news/<TICKER>_<DATE>.json`)
+read directly by `tradingagents/dataflows/news_cache.py`. Run it before an
+analysis pass so the news and sentiment analysts load the cached file without
+overwriting an existing entry:
+
+```bash
+# Live collection for an ETF, single stock, or future (writes to ~/.tradingagents/cache/news/)
+python scripts/collect_news.py QQQ
+python scripts/collect_news.py NVDA
+python scripts/collect_news.py GC=F
+
+# Offline self-test (synthetic data, zero network calls)
+python scripts/collect_news.py --selftest
+
+# Offline replay / archive top-up
+RAW_ARCHIVE="$HOME/.tradingagents/news-collector/raw/NVDA_2026-11-11"
+python scripts/collect_news.py NVDA 2026-11-11 --replay "$RAW_ARCHIVE" --out /tmp/news-replay
+```
+
+Raw RSS archives and scratch SEC/ETF work caches default to
+`${TRADINGAGENTS_NEWS_COLLECTOR_DIR:-$HOME/.tradingagents/news-collector}` so
+running the collector never leaves untracked artifacts inside the Git repository.
+Pass `--alias SYM=Name` for tickers absent from the built-in `NAMES` table.
