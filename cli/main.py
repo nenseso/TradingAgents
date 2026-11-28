@@ -101,6 +101,21 @@ def analyze(
         None, "--language", "-l",
         help="Output language for reports (e.g. 'zh-CN', 'Chinese', 'English')",
     ),
+    collect_news: Annotated[
+        bool | None,
+        typer.Option(
+            "--collect-news/--no-collect-news",
+            help="Pre-collect dated news into the version-3 news cache before analysis. "
+            "Omit to honor TRADINGAGENTS_COLLECT_NEWS.",
+        ),
+    ] = None,
+    news_alias: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--news-alias",
+            help="Repeatable SYM=Name alias forwarded to the news collector when --collect-news is active.",
+        ),
+    ] = None,
 ):
     """Run an analysis. This is what a bare `tradingagents` does.
 
@@ -155,6 +170,10 @@ def analyze(
             flags["risk_rounds"] = risk_rounds
         if research_depth is not None:
             flags["research_depth"] = research_depth
+        if collect_news is not None:
+            flags["collect_news"] = collect_news
+        if news_alias:
+            flags["news_alias"] = list(news_alias)
         from tradingagents.dataflows.reference_price import market_session_state
 
         session = market_session_state()

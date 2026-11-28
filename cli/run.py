@@ -23,6 +23,7 @@ from cli.display import (
     update_display,
     update_research_team_status,
 )
+from cli.news_prefetch import prefetch_news_if_needed, should_collect_news
 from cli.selections import get_user_selections, unattended_gaps
 from cli.stats_handler import StatsCallbackHandler
 from tradingagents.agents.rating import is_review, run_rating
@@ -127,6 +128,8 @@ def _build_run_config(selections: dict, checkpoint: bool | None, flags: dict | N
     # the flag preserves TRADINGAGENTS_CHECKPOINT_ENABLED / the default (#976).
     if checkpoint is not None:
         config["checkpoint_enabled"] = checkpoint
+    if flags.get("collect_news") is not None:
+        config["collect_news_before_run"] = bool(flags["collect_news"])
     return config
 
 
@@ -147,6 +150,11 @@ def run_analysis(checkpoint: bool | None = None, portfolio=None, flags=None):
             if flags.get("risk_rounds"):
                 cfg["max_risk_discuss_rounds"] = int(flags["risk_rounds"])
             console.print(f"\n[bold cyan]=== Starting Joint Comparative Analysis: {', '.join(cmp_tickers)} (as of {trade_date}) ===[/bold cyan]\n")
+            if should_collect_news(flags, cfg):
+                console.print(
+                    "[dim]Note: --collect-news applies to single-ticker/ETF/futures runs; "
+                    "compare mode uses its built-in union news cache.[/dim]"
+                )
             if from_cache:
                 console.print("[dim]Option --from-cache enabled: Reusing valid cached reports...[/dim]")
             stats_handler = StatsCallbackHandler()
@@ -187,6 +195,32 @@ def run_analysis(checkpoint: bool | None = None, portfolio=None, flags=None):
     selected_analyst_keys = [a for a in ANALYST_ORDER if a in selected_set]
     analyst_execution_plan = build_analyst_execution_plan(selected_analyst_keys)
     analyst_wall_time_tracker = AnalystWallTimeTracker(analyst_execution_plan)
+
+    if should_collect_news(flags, config):
+        console.print(
+            f"[cyan]Pre-collecting news for {selections['ticker']} ({selections['analysis_date']})...[/cyan]"
+        )
+        try:
+            prefetch_status, cache_path = prefetch_news_if_needed(
+                selections["ticker"],
+                selections["analysis_date"],
+                config["data_cache_dir"],
+                aliases=flags.get("news_alias"),
+                selected_analysts=selected_analyst_keys,
+                from_cache=bool(flags.get("from_cache")),
+            )
+        except RuntimeError as exc:
+            console.print(f"[red]News pre-collection failed:[/red] {exc}")
+            console.print("[yellow]Tip: pass --no-collect-news to run without pre-collection.[/yellow]")
+            raise typer.Exit(code=1) from None
+        if prefetch_status == "cache_hit":
+            console.print(f"[green]✓ News cache already exists:[/green] {cache_path} (skipping collection)")
+        elif prefetch_status == "collected":
+            console.print(f"[green]✓ Pre-collected news cache:[/green] {cache_path}")
+        elif prefetch_status == "skipped_no_news_analyst":
+            console.print("[dim]Skipping news pre-collection (neither news nor sentiment analyst selected).[/dim]")
+        elif prefetch_status == "skipped_from_cache":
+            console.print("[dim]Skipping news pre-collection (--from-cache enabled).[/dim]")
 
     graph = TradingAgentsGraph(
         selected_analyst_keys,

@@ -20,6 +20,7 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_SEC_EARNINGS_RELEASE_MAX_CHARS": "sec_earnings_release_max_chars",
     "TRADINGAGENTS_METRIC_RECONCILIATION_ENABLED": "metric_reconciliation_enabled",
     "TRADINGAGENTS_NEWS_COVERAGE_ENABLED": "news_coverage_enabled",
+    "TRADINGAGENTS_COLLECT_NEWS": "collect_news_before_run",
     "TRADINGAGENTS_CALIBRATION_ENABLED": "calibration_enabled",
     "TRADINGAGENTS_EVALUATION_HORIZON_DAYS": "evaluation_horizon_days",
     "TRADINGAGENTS_MAX_POSITION_WEIGHT": "max_position_weight",
@@ -158,6 +159,7 @@ def build_default_config() -> dict:
         # Checkpoint/resume: when True, LangGraph saves state after each node
         # so a crashed run can resume from the last successful step.
         "checkpoint_enabled": False,
+        "collect_news_before_run": False,
         "report_tool_audit_enabled": False,
         # Output language for analyst reports and final decision
         "output_language": "zh-CN",

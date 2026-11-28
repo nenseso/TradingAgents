@@ -1007,22 +1007,30 @@ write a normal memory entry, or create an executable order. The same typed targe
 and final order are copied into `runs/track_record.jsonl`. Existing checkpoints
 are isolated by a strict target schema version and must be rerun.
 
-### Standalone News Collector (`scripts/collect_news.py`)
+### Standalone News Collector (`scripts/collect_news.py`) & One-Command Pre-Collection
 
-`scripts/collect_news.py` pre-collects dated news from Google News RSS, Yahoo
-Finance RSS, Federal Reserve Monetary Policy releases, and SEC 8-K filings into
-the version-3 cache format (`<TRADINGAGENTS_CACHE_DIR>/news/<TICKER>_<DATE>.json`)
-read directly by `tradingagents/dataflows/news_cache.py`. Run it before an
-analysis pass so the news and sentiment analysts load the cached file without
-overwriting an existing entry:
+`cli.collect_news` (also runnable via `scripts/collect_news.py`) pre-collects dated
+news from Google News RSS, Yahoo Finance RSS, Federal Reserve Monetary Policy
+releases, and SEC 8-K filings into the version-3 cache format
+(`<TRADINGAGENTS_CACHE_DIR>/news/<TICKER>_<DATE>.json`) read directly by
+`tradingagents/dataflows/news_cache.py`.
+
+To automatically collect news **and then run analysis in a single command**, either
+pass `--collect-news` per run or set `TRADINGAGENTS_COLLECT_NEWS=true` in `.env`
+(existing same-day caches are reused without overwriting; pass `--no-collect-news`
+to skip for a specific run):
 
 ```bash
-# Live collection for an ETF, single stock, or future (writes to ~/.tradingagents/cache/news/)
-python scripts/collect_news.py QQQ
-python scripts/collect_news.py NVDA
-python scripts/collect_news.py GC=F
+# Single command: auto-collect news first, then run analysis (works with or without --ticker)
+tradingagents --collect-news --ticker NVDA
+tradingagents --collect-news --ticker QQQ
+tradingagents --collect-news --ticker GC=F
 
-# Offline self-test (synthetic data, zero network calls)
+# Or enable permanently in .env (TRADINGAGENTS_COLLECT_NEWS=true), then just run:
+tradingagents --ticker NVDA
+
+# Standalone collector usage & offline checks
+python scripts/collect_news.py NVDA
 python scripts/collect_news.py --selftest
 
 # Offline replay / archive top-up
@@ -1033,4 +1041,5 @@ python scripts/collect_news.py NVDA 2026-11-11 --replay "$RAW_ARCHIVE" --out /tm
 Raw RSS archives and scratch SEC/ETF work caches default to
 `${TRADINGAGENTS_NEWS_COLLECTOR_DIR:-$HOME/.tradingagents/news-collector}` so
 running the collector never leaves untracked artifacts inside the Git repository.
-Pass `--alias SYM=Name` for tickers absent from the built-in `NAMES` table.
+Pass `--news-alias SYM=Name` on `tradingagents` (or `--alias SYM=Name` on
+`scripts/collect_news.py`) for tickers absent from the built-in `NAMES` table.
